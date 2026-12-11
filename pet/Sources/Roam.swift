@@ -1,0 +1,733 @@
+import AppKit
+
+/// Somewhere she can stand: the bottom of the screen (just above the Dock)
+/// or the top edge of another app's window. Screen coordinates.
+struct Platform {
+    var y: CGFloat
+    var x0: CGFloat
+    var x1: CGFloat
+    /// The window whose top edge this is; nil for the bottom of the screen.
+    var window: CGWindowID?
+    var owner = ""
+
+    var isGround: Bool { window == nil }
+    var width: CGFloat { x1 - x0 }
+    func clamp(_ x: CGFloat, margin: CGFloat = 0) -> CGFloat {
+        let m = min(margin, width / 2)
+        return min(max(x, x0 + m), x1 - m)
+    }
+    func contains(_ x: CGFloat, slack: CGFloat = 0) -> Bool { x >= x0 - slack && x <= x1 + slack }
+    func same(_ o: Platform?) -> Bool { o != nil && o!.window == window && (window != nil || abs(o!.y - y) < 1) }
+}
+
+/// The other apps' windows, as places to stand. Window positions are
+/// readable without any permission (titles are not, and are not needed).
+enum Desk {
+    struct Win {
+        var id: CGWindowID
+        var frame: CGRect
+        var owner: String
+    }
+
+    private static var primaryHeight: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
+
+    private static func cocoa(_ r: CGRect) -> CGRect {
+        CGRect(x: r.minX, y: primaryHeight - r.maxY, width: r.width, height: r.height)
+    }
+
+    /// Normal windows of other apps that are on screen, front to back.
+    static func windows(excluding pid: pid_t) -> [Win] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return [] }
+        var out: [Win] = []
+        for w in list {
+            guard (w[kCGWindowLayer as String] as? Int) == 0,
+                  let p = w[kCGWindowOwnerPID as String] as? Int32, p != pid,
+                  let n = w[kCGWindowNumber as String] as? Int,
+                  let bd = w[kCGWindowBounds as String] as? NSDictionary,
+                  let r = CGRect(dictionaryRepresentation: bd as CFDictionary) else { continue }
+            if let a = w[kCGWindowAlpha as String] as? Double, a < 0.3 { continue }
+            out.append(Win(id: CGWindowID(n), frame: cocoa(r), owner: w[kCGWindowOwnerName as String] as? String ?? ""))
+        }
+        return out
+    }
+
+    /// Where a window is now, or nil once it is closed, hidden or minimized.
+    static func frame(of id: CGWindowID) -> CGRect? {
+        guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]],
+              let w = list.first,
+              (w[kCGWindowIsOnscreen as String] as? Bool) == true,
+              let bd = w[kCGWindowBounds as String] as? NSDictionary,
+              let r = CGRect(dictionaryRepresentation: bd as CFDictionary) else { return nil }
+        return cocoa(r)
+    }
+
+    /// For the debug channel: every on-screen window as the system reports it, and the places to stand.
+    static func dump(screen: NSScreen?, excluding pid: pid_t, headroom: CGFloat) -> String {
+        var s = "screens: " + NSScreen.screens.map { "\($0.frame) visible=\($0.visibleFrame)" }.joined(separator: " | ") + "\n"
+        let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        s += "raw windows: \(raw.count)\n"
+        for w in raw.prefix(60) {
+            let layer = w[kCGWindowLayer as String] as? Int ?? -99
+            let owner = w[kCGWindowOwnerName as String] as? String ?? "?"
+            let p = w[kCGWindowOwnerPID as String] as? Int32 ?? -1
+            var r = CGRect.zero
+            if let bd = w[kCGWindowBounds as String] as? NSDictionary, let rr = CGRect(dictionaryRepresentation: bd as CFDictionary) { r = rr }
+            let a = w[kCGWindowAlpha as String] as? Double ?? -1
+            s += "  layer=\(layer) pid=\(p) \(owner) \(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))x\(Int(r.height)) alpha=\(a)\n"
+        }
+        if let sc = screen {
+            s += "platforms:\n" + platforms(on: sc, excluding: pid, headroom: headroom)
+                .map { "  \($0.isGround ? "ground" : $0.owner) y=\(Int($0.y)) x=\(Int($0.x0))..\(Int($0.x1))" }.joined(separator: "\n")
+        }
+        return s
+    }
+
+    /// The bottom of the screen and the visible stretches of window tops on it.
+    static func platforms(on screen: NSScreen, excluding pid: pid_t, headroom: CGFloat) -> [Platform] {
+        let vf = screen.visibleFrame
+        // Kept in from the sides of the screen far enough that she is never cut off by them.
+        let inset = max(8, headroom * 0.24)
+        var out = [Platform(y: vf.minY, x0: vf.minX + inset, x1: vf.maxX - inset, window: nil)]
+        let wins = windows(excluding: pid)
+        for (i, w) in wins.enumerated() {
+            let f = w.frame
+            guard f.width >= 220, f.height >= 110 else { continue }
+            let y = f.maxY
+            // On this screen, with room above it for her.
+            guard y > vf.minY + 70, y + headroom < vf.maxY, f.maxX > vf.minX + 60, f.minX < vf.maxX - 60 else { continue }
+            var segs: [(CGFloat, CGFloat)] = [(max(f.minX + 16, vf.minX + inset), min(f.maxX - 16, vf.maxX - inset))]
+            // A stretch hidden behind a window in front of it is not somewhere to stand.
+            for front in wins[..<i] where front.frame.minY < y + 3 && front.frame.maxY > y - 3 {
+                let a = front.frame.minX - 8, b = front.frame.maxX + 8
+                segs = segs.flatMap { s -> [(CGFloat, CGFloat)] in
+                    if b <= s.0 || a >= s.1 { return [s] }
+                    var r: [(CGFloat, CGFloat)] = []
+                    if a > s.0 { r.append((s.0, a)) }
+                    if b < s.1 { r.append((b, s.1)) }
+                    return r
+                }
+            }
+            if let best = segs.max(by: { ($0.1 - $0.0) < ($1.1 - $1.0) }), best.1 - best.0 >= 100 {
+                out.append(Platform(y: y, x0: best.0, x1: best.1, window: w.id, owner: w.owner))
+            }
+        }
+        return out
+    }
+}
+
+/// Her body on the desktop (the full-body sprite only): she stands on the
+/// bottom of the screen or on top of your windows, walks, runs, hops up,
+/// jumps down, swims through the air to a far window, sits with her legs
+/// dangling over an edge, holds on when you drag the window she is on, and
+/// falls when it goes away.
+final class Roamer {
+    private let window: NSWindow
+    private let stage: PetStage
+    private let pid = ProcessInfo.processInfo.processIdentifier
+
+    /// What she is standing on; nil while in the air (or held).
+    private(set) var platform: Platform?
+    /// Where her feet are (or her bottom, sitting), in screen coordinates.
+    private(set) var pos = NSPoint.zero
+    private(set) var moving = false
+    private(set) var sitting = false
+    /// Hanging from the edge of a window you are dragging.
+    private(set) var hanging = false
+    /// Off for "stay where I drop her".
+    var gravity = true
+
+    /// While she moves (so the speech bubble follows her head).
+    var onMove: (() -> Void)?
+    /// A move ended; the controller picks how she stands now.
+    var onSettle: (() -> Void)?
+    /// She landed, this hard (0.3 a hop ... 1.5 a long fall).
+    var onLand: ((CGFloat) -> Void)?
+
+    private var timer: Timer?
+    private var tick: ((CGFloat) -> Bool)?
+    private var finish: (() -> Void)?
+    private var last = Date()
+    private var rideTimer: Timer?
+    private var rideFrame: CGRect?
+    private var stillSince = Date()
+
+    private var scale: CGFloat { stage.spriteSize / 128 }
+
+    init(window: NSWindow, stage: PetStage) {
+        self.window = window
+        self.stage = stage
+        stage.onPose = { [weak self] in self?.replace() }
+        sync()
+    }
+
+    deinit {
+        timer?.invalidate()
+        rideTimer?.invalidate()
+    }
+
+    func shutdown() {
+        stop()
+        rideTimer?.invalidate()
+        rideTimer = nil
+        stage.onPose = nil
+    }
+
+    private var screen: NSScreen? {
+        let c = NSPoint(x: pos.x, y: pos.y + 20)
+        return NSScreen.screens.first { $0.frame.contains(c) } ?? window.screen ?? NSScreen.main
+    }
+
+    /// Debug: a make-believe ledge (window id 0) to try hops and sitting on.
+    var testLedge: Platform?
+
+    func platforms() -> [Platform] {
+        guard let s = screen else { return [] }
+        var all = Desk.platforms(on: s, excluding: pid, headroom: stage.spriteSize * 1.05)
+        if let t = testLedge { all.append(t) }
+        return all
+    }
+
+    // MARK: placing
+
+    /// Put her feet (or seat) at a point.
+    private func put(_ p: NSPoint) {
+        pos = p
+        window.setFrameOrigin(NSPoint(x: p.x - window.frame.width / 2, y: p.y - stage.support()))
+    }
+
+    /// The pose changed: keep the same point on the edge (in your hand or in
+    /// the air her window is moved by whoever holds her).
+    func replace() {
+        if edge == .left, stage.state == "peek" { stage.face(right: true) }
+        guard platform != nil else { return }
+        put(pos)
+    }
+
+    /// Read her position back from the window (after you dragged her).
+    func sync() {
+        pos = NSPoint(x: window.frame.midX, y: window.frame.minY + stage.support())
+    }
+
+    /// The highest place to stand under a point (with a little slack above it,
+    /// so dropping her near an edge puts her on it).
+    func below(_ p: NSPoint, slack: CGFloat = 26) -> Platform? {
+        let all = platforms()
+        return all.filter { $0.contains(p.x, slack: 6) && $0.y <= p.y + slack }.max { $0.y < $1.y }
+            ?? all.first
+    }
+
+    /// After launch: stand on whatever is under her (or on the bottom of the screen).
+    func settle() {
+        sync()
+        guard let p = below(pos, slack: 40) else { return }
+        platform = p
+        put(NSPoint(x: p.clamp(pos.x, margin: 10), y: p.y))
+        startRiding()
+    }
+
+    // MARK: motion
+
+    private func run(_ step: @escaping (CGFloat) -> Bool, then: (() -> Void)?) {
+        timer?.invalidate()
+        finish = then
+        tick = step
+        moving = true
+        last = Date()
+        let t = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] t in
+            guard let self = self, let step = self.tick else { t.invalidate(); return }
+            let now = Date()
+            let dt = CGFloat(min(0.05, now.timeIntervalSince(self.last)))
+            self.last = now
+            let done = step(dt)
+            self.onMove?()
+            if done {
+                t.invalidate()
+                self.timer = nil
+                self.tick = nil
+                self.moving = false
+                let f = self.finish
+                self.finish = nil
+                f?()
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    /// Stop moving (you picked her up, or she has something else to do).
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        tick = nil
+        finish = nil
+        moving = false
+    }
+
+    /// Picked up: she is in your hand, not on anything.
+    func lift() {
+        stop()
+        platform = nil
+        sitting = false
+        hanging = false
+        if edge != nil {
+            edge = nil
+            onEdge?(nil, false)
+        }
+    }
+
+    /// Walk (or run) along what she is on. `gait` is another walking cycle
+    /// to use, such as "carry" when she has something in her hands.
+    func walk(to x: CGFloat, fast: Bool = false, gait: String? = nil, then: (() -> Void)? = nil) {
+        guard let p = platform else { then?(); return }
+        let target = p.clamp(x, margin: 8)
+        guard abs(target - pos.x) > 4 else { then?(); return }
+        sitting = false
+        let dir: CGFloat = target > pos.x ? 1 : -1
+        stage.play(gait ?? (fast ? "run" : "walk"))
+        stage.face(right: dir > 0)
+        let base: CGFloat = gait != nil ? 54 : (fast ? 200 : 66)
+        let speed = base * scale
+        run({ [weak self] dt in
+            guard let self = self, let p = self.platform else { return true }
+            var x = self.pos.x + dir * speed * dt
+            let arrived = dir > 0 ? x >= target : x <= target
+            if arrived { x = target }
+            self.put(NSPoint(x: x, y: p.y))
+            return arrived
+        }, then: then)
+    }
+
+    /// A hop through the air onto a place to stand.
+    func jump(to q: Platform, x: CGFloat, then: (() -> Void)? = nil) {
+        sitting = false
+        hanging = false
+        let s = pos, t = NSPoint(x: q.clamp(x, margin: 14), y: q.y)
+        let dist = hypot(t.x - s.x, t.y - s.y)
+        let top = max(s.y, t.y) + (46 + dist * 0.12) * scale
+        let ctrl = NSPoint(x: (s.x + t.x) / 2, y: 2 * top - (s.y + t.y) / 2)
+        let flight = 0.42 + Double(dist) / 1500
+        stage.play("jump", restart: true)
+        stage.face(right: t.x > s.x)
+        platform = nil
+        var time = -0.16 // a crouch before she leaves the ground
+        run({ [weak self] dt in
+            guard let self = self else { return true }
+            time += Double(dt)
+            guard time > 0 else { return false }
+            let k = CGFloat(min(1, time / flight))
+            let a = (1 - k) * (1 - k), b = 2 * (1 - k) * k, c = k * k
+            self.put(NSPoint(x: a * s.x + b * ctrl.x + c * t.x, y: a * s.y + b * ctrl.y + c * t.y))
+            return k >= 1
+        }, then: { [weak self] in
+            guard let self = self else { return }
+            self.arrive(on: q, at: t, strength: t.y > s.y ? 0.35 : 0.6)
+            then?()
+        })
+    }
+
+    /// Fall to whatever is under her (an edge up to `slack` above her feet counts:
+    /// dropped a little low over a window, she lands on its top).
+    func fall(slack: CGFloat = 0, then: (() -> Void)? = nil) {
+        sitting = false
+        hanging = false
+        guard gravity, let p = below(pos, slack: slack) else { then?(); return }
+        if pos.y - p.y < 4 {
+            arrive(on: p, at: NSPoint(x: p.clamp(pos.x), y: p.y), strength: 0.3)
+            then?()
+            return
+        }
+        platform = nil
+        stage.play("fall")
+        var vy: CGFloat = 0
+        let x = p.clamp(pos.x, margin: 6)
+        run({ [weak self] dt in
+            guard let self = self else { return true }
+            vy += 2600 * self.scale * dt
+            var y = self.pos.y - vy * dt
+            let done = y <= p.y
+            if done { y = p.y }
+            self.put(NSPoint(x: self.pos.x + (x - self.pos.x) * min(1, 8 * dt), y: y))
+            return done
+        }, then: { [weak self] in
+            guard let self = self else { return }
+            self.arrive(on: p, at: NSPoint(x: x, y: p.y), strength: min(1.5, 0.35 + vy / (1500 * self.scale)))
+            then?()
+        })
+    }
+
+    /// Swim through the air (she is a whale, after all) to a far place to stand.
+    func swim(to q: Platform, x: CGFloat, then: (() -> Void)? = nil) {
+        sitting = false
+        hanging = false
+        let s = pos, t = NSPoint(x: q.clamp(x, margin: 14), y: q.y)
+        let dist = hypot(t.x - s.x, t.y - s.y)
+        let time = max(1.2, Double(dist / (150 * scale)))
+        stage.play("swim")
+        stage.face(right: t.x > s.x)
+        platform = nil
+        var e = 0.0
+        run({ [weak self] dt in
+            guard let self = self else { return true }
+            e += Double(dt)
+            let kd = min(1, e / time)
+            let k = CGFloat(kd)
+            let m = k * k * (3 - 2 * k)
+            let wave = CGFloat(sin(kd * .pi * 4)) * 9 * (1 - k)
+            let arc = CGFloat(sin(kd * .pi)) * 40
+            let bob = (wave + arc) * self.scale
+            self.put(NSPoint(x: s.x + (t.x - s.x) * m, y: s.y + (t.y - s.y) * m + bob))
+            return kd >= 1
+        }, then: { [weak self] in
+            guard let self = self else { return }
+            self.arrive(on: q, at: t, strength: 0.3)
+            then?()
+        })
+    }
+
+    private func arrive(on q: Platform, at p: NSPoint, strength: CGFloat) {
+        platform = q
+        put(p)
+        stage.play("land", restart: true) { [weak self] in self?.onSettle?() }
+        put(p)
+        onLand?(strength)
+        startRiding()
+    }
+
+    /// Sit on the edge she is on, legs dangling (window tops only).
+    func sit() {
+        guard let p = platform, !p.isGround, !moving else { return }
+        sitting = true
+        stage.play("sit")
+        put(NSPoint(x: pos.x, y: p.y))
+    }
+
+    func standUp() {
+        sitting = false
+        hanging = false
+    }
+
+    // MARK: on her own
+
+    /// Something to do by herself. Returns a word for what she did, or nil.
+    @discardableResult
+    func wander(lively: Bool) -> String? {
+        guard !moving, gravity else { return nil }
+        let all = platforms()
+        guard !all.isEmpty else { return nil }
+        if platform == nil { settle() }
+        guard let here = platform else { return nil }
+        let others = all.filter { !$0.same(here) && $0.width > 120 }
+        let r = Int.random(in: 0..<100)
+        if sitting {
+            // Sitting is a nice place to stay a while.
+            if r < 60 { return nil }
+            standUp()
+        }
+        if r < (others.isEmpty ? 100 : (lively ? 38 : 52)) {
+            let dx = CGFloat.random(in: 70...240) * scale * (Bool.random() ? 1 : -1)
+            var x = here.clamp(pos.x + dx, margin: 20)
+            if abs(x - pos.x) < 30 { x = here.clamp(pos.x - dx, margin: 20) }
+            walk(to: x, fast: lively && Int.random(in: 0..<4) == 0) { [weak self] in self?.onSettle?() }
+            return "stroll"
+        }
+        if !here.isGround, r < 60 {
+            sit()
+            onSettle?()
+            return "sit"
+        }
+        guard let q = others.randomElement() else { return nil }
+        go(to: q, x: q.x0 + CGFloat.random(in: 0.2...0.8) * q.width)
+        return q.isGround ? "down" : "up"
+    }
+
+    /// Get onto another place to stand: walk under it and hop up, hop down
+    /// from the end of a window, or swim there when it is far.
+    func go(to q: Platform, x: CGFloat, then: (() -> Void)? = nil) {
+        guard let here = platform else { swim(to: q, x: x, then: then); return }
+        let tx = q.clamp(x, margin: 20)
+        let rise = q.y - here.y
+        // Landing ends with onSettle (after the landing pose plays).
+        let done: () -> Void = { then?() }
+        if rise > 300 * scale || abs(tx - pos.x) > 700 * scale {
+            swim(to: q, x: tx, then: done)
+            return
+        }
+        // Take off from the nearest spot on this edge, then hop.
+        let side: CGFloat = tx > pos.x ? 1 : -1
+        let lead: CGFloat = rise > 0 ? -60 : 70
+        let from = here.clamp(tx + lead * scale * side, margin: 10)
+        walk(to: from) { [weak self] in self?.jump(to: q, x: tx, then: done) }
+    }
+
+    /// Swim to some other place on the screen (a little show).
+    func swimSomewhere(then: (() -> Void)? = nil) {
+        guard !moving, let q = platforms().filter({ !$0.same(platform) }).randomElement() else { then?(); return }
+        swim(to: q, x: q.x0 + CGFloat.random(in: 0.2...0.8) * q.width, then: then)
+    }
+
+    // MARK: riding a window
+
+    private func startRiding() {
+        rideTimer?.invalidate()
+        rideFrame = nil
+        guard let id = platform?.window, id != 0 else { return }
+        rideFrame = Desk.frame(of: id)
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.ride() }
+        RunLoop.main.add(t, forMode: .common)
+        rideTimer = t
+    }
+
+    /// The window under her moved, closed or was minimized.
+    private func ride() {
+        guard let p = platform, let id = p.window else { rideTimer?.invalidate(); return }
+        guard let f = Desk.frame(of: id) else {
+            rideTimer?.invalidate()
+            stop()
+            fall()
+            return
+        }
+        guard let old = rideFrame else { rideFrame = f; return }
+        let dx = f.minX - old.minX, dy = f.maxY - old.maxY
+        let resized = abs(f.width - old.width) > 0.5
+        rideFrame = f
+        guard dx != 0 || dy != 0 || resized else {
+            if hanging, Date().timeIntervalSince(stillSince) > 0.8 {
+                // It stopped: climb back up.
+                hanging = false
+                stage.play("jump", restart: true) { [weak self] in self?.onSettle?() }
+                put(pos)
+            }
+            return
+        }
+        stillSince = Date()
+        var q = p
+        q.y = f.maxY
+        q.x0 += dx
+        q.x1 += dx
+        if resized { q.x0 = f.minX + 16; q.x1 = f.maxX - 16 }
+        platform = q
+        guard q.contains(pos.x, slack: 4) else {
+            stop()
+            fall()
+            return
+        }
+        // Dragged about: she holds on to the edge.
+        if !moving, hypot(dx, dy) > 14, !hanging {
+            hanging = true
+            sitting = false
+            stage.play("hang")
+        }
+        put(NSPoint(x: pos.x + dx, y: q.y))
+        onMove?()
+        // Follow closely while the window keeps moving.
+        if rideTimer?.timeInterval ?? 1 > 0.1 {
+            rideTimer?.invalidate()
+            let t = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.ride() }
+            RunLoop.main.add(t, forMode: .common)
+            rideTimer = t
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.slowRide() }
+        }
+    }
+
+    private func slowRide() {
+        guard platform?.window != nil else { return }
+        if Date().timeIntervalSince(stillSince) < 1.2 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.slowRide() }
+            return
+        }
+        rideTimer?.invalidate()
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.ride() }
+        RunLoop.main.add(t, forMode: .common)
+        rideTimer = t
+    }
+
+    /// Dropped by you: land on whatever is under her. Let go against the top
+    /// of the screen she grabs it and hangs; over a side she hides behind it
+    /// (down on the floor) and peeks out.
+    func drop() {
+        sync()
+        hanging = false
+        sitting = false
+        switch edgeAtDrop() {
+        case .top?:
+            hangFromTop(placed: true)
+            return
+        case let side?:
+            if gravity {
+                fall(slack: 26) { [weak self] in
+                    guard let self = self else { return }
+                    if self.platform?.isGround == true {
+                        self.peekFrom(side, placed: true)
+                    } else {
+                        // Landed on a window at that side: a step in, so she is not cut off.
+                        let step = (side == .right ? -1 : 1) * self.stage.spriteSize * 0.3
+                        self.walk(to: self.pos.x + step) { [weak self] in self?.onSettle?() }
+                    }
+                }
+                return
+            }
+            keepOnScreen()
+        case nil:
+            break
+        }
+        guard gravity else { platform = nil; return }
+        fall(slack: 26)
+    }
+
+    // MARK: edges of the screen
+
+    enum Edge { case left, right, top }
+    /// Hiding behind a side of the screen peeking out, or hanging from the top.
+    private(set) var edge: Edge?
+    /// She took hold of an edge (`placed`: because you put her there), or let go (nil).
+    var onEdge: ((Edge?, Bool) -> Void)?
+
+    /// An outer edge of this screen (not the seam to another display).
+    private func isOuter(_ e: Edge, of s: NSScreen) -> Bool {
+        let f = s.frame
+        return !NSScreen.screens.contains { o in
+            guard o != s else { return false }
+            let g = o.frame
+            switch e {
+            case .right: return abs(g.minX - f.maxX) < 2 && g.maxY > f.minY && g.minY < f.maxY
+            case .left: return abs(g.maxX - f.minX) < 2 && g.maxY > f.minY && g.minY < f.maxY
+            case .top: return abs(g.minY - f.maxY) < 2 && g.maxX > f.minX && g.minX < f.maxX
+            }
+        }
+    }
+
+    /// Where you let go of her, if that is against an edge: the top when her
+    /// head reaches it, a side when a good part of her is over it.
+    private func edgeAtDrop() -> Edge? {
+        guard let sc = window.screen ?? screen else { return nil }
+        let vf = sc.visibleFrame, s = stage.spriteSize
+        if window.frame.minY + PetStage.footPad + s * 0.9 >= vf.maxY, isOuter(.top, of: sc) { return .top }
+        if window.frame.midX >= vf.maxX - s * 0.3, isOuter(.right, of: sc) { return .right }
+        if window.frame.midX <= vf.minX + s * 0.3, isOuter(.left, of: sc) { return .left }
+        return nil
+    }
+
+    /// Not cut off by the side of the screen (where she stays put without gravity).
+    private func keepOnScreen() {
+        guard let vf = (window.screen ?? screen)?.visibleFrame else { return }
+        let m = stage.spriteSize * 0.3
+        let x = min(max(pos.x, vf.minX + m), vf.maxX - m)
+        if x != pos.x { put(NSPoint(x: x, y: pos.y)) }
+    }
+
+    /// Where her feet go when she peeks from that side: the drawing is cut
+    /// straight down its right side, which goes against the side of the screen.
+    private func peekSpot(_ side: Edge, on ground: Platform, in vf: NSRect) -> NSPoint {
+        let half = stage.spriteSize / 2
+        return NSPoint(x: side == .right ? vf.maxX - half : vf.minX + half, y: ground.y)
+    }
+
+    /// Hide behind a side of the screen, down on the floor, and peek out
+    /// (slowly, from out of sight).
+    func peekFrom(_ side: Edge, placed: Bool = false) {
+        guard side != .top, let vf = (window.screen ?? screen)?.visibleFrame, let ground = platforms().first else { return }
+        stop()
+        sitting = false
+        hanging = false
+        platform = ground
+        edge = side
+        stage.play("peek", restart: true)
+        stage.face(right: side == .left)
+        let home = peekSpot(side, on: ground, in: vf)
+        let away: CGFloat = (side == .right ? 1 : -1) * stage.spriteSize * 0.6
+        put(NSPoint(x: home.x + away, y: home.y))
+        var t: CGFloat = 0
+        run({ [weak self] dt in
+            guard let self = self else { return true }
+            t += dt
+            let k = min(1, t / 0.9)
+            self.put(NSPoint(x: home.x + away * (1 - k * k * (3 - 2 * k)), y: home.y))
+            return k >= 1
+        }, then: nil)
+        onEdge?(side, placed)
+    }
+
+    /// Shy: duck back behind the side, then peek out again, slowly.
+    func duck() {
+        guard let side = edge, side != .top, !moving, let vf = (window.screen ?? screen)?.visibleFrame,
+              let ground = platform else { return }
+        let home = peekSpot(side, on: ground, in: vf)
+        let away: CGFloat = (side == .right ? 1 : -1) * stage.spriteSize * 0.42
+        var t: CGFloat = 0
+        run({ [weak self] dt in
+            guard let self = self else { return true }
+            t += dt
+            let k: CGFloat
+            if t < 0.15 { k = t / 0.15 } else if t < 1.5 { k = 1 } else { k = max(0, 1 - (t - 1.5) / 1.1) }
+            self.put(NSPoint(x: home.x + away * k, y: home.y))
+            return t >= 2.6
+        }, then: nil)
+    }
+
+    /// Grab the top of the screen and hang there, legs kicking.
+    func hangFromTop(placed: Bool = false) {
+        guard let vf = (window.screen ?? screen)?.visibleFrame else { return }
+        stop()
+        sitting = false
+        hanging = false
+        platform = nil
+        edge = .top
+        stage.play("hang", restart: true)
+        stage.face(right: false)
+        let m = stage.spriteSize * 0.42 // arms up and legs kicking: she is wide
+        // The hang pose rests on her hands: they go on the top edge.
+        put(NSPoint(x: min(max(window.frame.midX, vf.minX + m), vf.maxX - m), y: vf.maxY))
+        stage.bounce(strength: 0.5)
+        onEdge?(.top, placed)
+    }
+
+    /// Come out from behind the side (and stand), or let go of the top (and
+    /// fall, or float just below it without gravity).
+    func leaveEdge(then: (() -> Void)? = nil) {
+        guard let e = edge else { then?(); return }
+        edge = nil
+        onEdge?(nil, false)
+        switch e {
+        case .top:
+            // Her window stays where it is while the pose changes, so she does not jump.
+            stage.play("fall", restart: true)
+            sync()
+            if gravity {
+                fall(then: then)
+            } else {
+                guard let vf = (window.screen ?? screen)?.visibleFrame else { then?(); return }
+                put(NSPoint(x: pos.x, y: vf.maxY - stage.spriteSize * 1.05))
+                onSettle?()
+                then?()
+            }
+        case .left, .right:
+            guard let ground = platform ?? platforms().first else { then?(); return }
+            platform = ground
+            stage.hop()
+            stage.play("walk", restart: true)
+            put(NSPoint(x: e == .right ? ground.x1 - stage.spriteSize * 0.3 : ground.x0 + stage.spriteSize * 0.3, y: ground.y))
+            walk(to: e == .right ? ground.x1 - 110 * scale : ground.x0 + 110 * scale) { [weak self] in
+                self?.onSettle?()
+                then?()
+            }
+        }
+    }
+
+    /// Peek in from a side of the screen (the nearer one) for a while, then come back.
+    func peek(seconds: Double = 6, then: (() -> Void)? = nil) {
+        guard !moving, edge == nil, platform?.isGround == true, let vf = screen?.visibleFrame,
+              let ground = platforms().first else { then?(); return }
+        let side: Edge = pos.x > vf.midX ? .right : .left
+        guard let sc = screen, isOuter(side, of: sc) else { then?(); return }
+        platform = ground
+        walk(to: side == .right ? ground.x1 : ground.x0) { [weak self] in
+            guard let self = self else { return }
+            self.peekFrom(side)
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+                guard let self = self, self.edge == side, !self.moving else { then?(); return }
+                self.leaveEdge(then: then)
+            }
+        }
+    }
+}

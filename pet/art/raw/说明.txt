@@ -1,0 +1,6 @@
+这里是鲸鱼娘全身 Q 版的原图（Google AI Studio 里的 Nano Banana 3 画的）。
+
+· 命名：dk-动作名.png。每张是横排 4 帧（4:1）的动作表，比如 dk-walk.png、dk-dance.png。
+· 新画了动作就放进来，跟 Claude 说一声：她会抠图、对齐，拼成 assets/whale-girl-q 里的动作条，再重新构建 App。
+· 出图的设置和提示词模板见上一层的「出图指南.md」。
+· 这些图是二创素材，只能非商用（CC BY-NC-SA 4.0），见 assets/whale-girl-q/CREDITS.md。

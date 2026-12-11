@@ -20,3 +20,12 @@ __pycache__/
 # Stray binaries from `go build ./build/<cmd>` run at the repo root.
 /verify-artifact
 /review-eval
+
+# 鲸鱼娘清理器
+pet/build/
+pet/bin/
+pet/.dev/
+# 二创过程文件：原始大图体积大（约 200 MB），调试截图与参考图不随仓库发布
+pet/art/raw/*.png
+pet/art/_to_delete/
+pet/art/参考图.png

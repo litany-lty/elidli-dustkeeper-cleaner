@@ -1,0 +1,570 @@
+{
+ "default": "whale-girl-q",
+ "characters": {
+  "whale-girl-q": {
+   "name": "鲸鱼娘",
+   "credit": "AI 二创（Nano Banana 3）· 设定：上善 / ZipZipPipe",
+   "meta": {
+    "cell": 384,
+    "mouth": [
+     0.48,
+     0.58
+    ],
+    "headTop": [
+     0.5,
+     0.95
+    ]
+   },
+   "states": {
+    "idle": {
+     "sheet": "idle.png",
+     "frames": 2,
+     "fps": 2,
+     "playback": "blink",
+     "foot": 0.029
+    },
+    "hum": {
+     "sheet": "hum.png",
+     "frames": 2,
+     "fps": 3,
+     "playback": "loop",
+     "foot": 0.029
+    },
+    "walk": {
+     "sheet": "walk.png",
+     "frames": 4,
+     "fps": 6,
+     "playback": "loop",
+     "facing": "left",
+     "foot": 0.029
+    },
+    "run": {
+     "sheet": "run.png",
+     "frames": 4,
+     "fps": 11,
+     "playback": "loop",
+     "facing": "left",
+     "foot": 0.029
+    },
+    "jump": {
+     "sheet": "jump.png",
+     "frames": 4,
+     "fps": 4,
+     "playback": "once",
+     "frameMs": [
+      160,
+      200,
+      420,
+      320
+     ],
+     "facing": "left",
+     "air": true,
+     "foot": 0.036
+    },
+    "fall": {
+     "sheet": "fall.png",
+     "frames": 4,
+     "fps": 9,
+     "playback": "loop",
+     "air": true,
+     "foot": 0.023
+    },
+    "land": {
+     "sheet": "land.png",
+     "frames": 4,
+     "fps": 4,
+     "playback": "once",
+     "frameMs": [
+      110,
+      170,
+      140,
+      360
+     ],
+     "foot": 0.029
+    },
+    "sit": {
+     "sheet": "sit.png",
+     "frames": 4,
+     "fps": 2.5,
+     "playback": "loop",
+     "foot": 0.021,
+     "seat": 0.2
+    },
+    "hang": {
+     "sheet": "hang.png",
+     "frames": 4,
+     "fps": 4,
+     "playback": "loop",
+     "foot": 0.021,
+     "seat": 0.84
+    },
+    "drag": {
+     "sheet": "drag.png",
+     "frames": 4,
+     "fps": 3,
+     "playback": "loop",
+     "air": true,
+     "foot": 0.026
+    },
+    "swim": {
+     "sheet": "swim.png",
+     "frames": 4,
+     "fps": 6,
+     "playback": "loop",
+     "facing": "left",
+     "air": true,
+     "foot": 0.122
+    },
+    "peek": {
+     "sheet": "peek.png",
+     "frames": 4,
+     "fps": 1.4,
+     "playback": "loop",
+     "foot": 0.0
+    },
+    "eat": {
+     "sheet": "eat.png",
+     "frames": 4,
+     "fps": 4,
+     "playback": "loop",
+     "foot": 0.029
+    },
+    "eat2": {
+     "sheet": "eat2.png",
+     "frames": 4,
+     "fps": 4,
+     "playback": "loop",
+     "foot": 0.029
+    },
+    "eat3": {
+     "sheet": "eat3.png",
+     "frames": 4,
+     "fps": 4,
+     "playback": "loop",
+     "foot": 0.029
+    },
+    "gulp": {
+     "sheet": "gulp.png",
+     "frames": 4,
+     "fps": 4,
+     "playback": "once",
+     "frameMs": [
+      450,
+      550,
+      800,
+      650
+     ],
+     "foot": 0.026
+    },
+    "sleep": {
+     "sheet": "sleep.png",
+     "frames": 4,
+     "fps": 1,
+     "playback": "loop",
+     "foot": 0.036
+    },
+    "wake": {
+     "sheet": "wake.png",
+     "frames": 4,
+     "fps": 4,
+     "playback": "once",
+     "frameMs": [
+      900,
+      650,
+      420,
+      900
+     ],
+     "foot": 0.031
+    },
+    "stretch": {
+     "sheet": "stretch.png",
+     "frames": 4,
+     "fps": 4,
+     "playback": "once",
+     "frameMs": [
+      700,
+      650,
+      420,
+      800
+     ],
+     "foot": 0.029
+    },
+    "hungry": {
+     "sheet": "hungry.png",
+     "frames": 4,
+     "fps": 1,
+     "playback": "loop",
+     "facing": "left",
+     "foot": 0.073
+    },
+    "sweep": {
+     "sheet": "sweep.png",
+     "frames": 4,
+     "fps": 4,
+     "playback": "loop",
+     "facing": "left",
+     "foot": 0.018
+    },
+    "search": {
+     "sheet": "search.png",
+     "frames": 4,
+     "fps": 1.8,
+     "playback": "loop",
+     "foot": 0.023
+    },
+    "headpat": {
+     "sheet": "headpat.png",
+     "frames": 4,
+     "fps": 2.5,
+     "playback": "loop",
+     "foot": 0.029
+    },
+    "wave": {
+     "sheet": "wave.png",
+     "frames": 4,
+     "fps": 5,
+     "playback": "loop",
+     "foot": 0.029
+    },
+    "joy": {
+     "sheet": "joy.png",
+     "frames": 4,
+     "fps": 5,
+     "playback": "loop",
+     "foot": 0.026
+    },
+    "shy": {
+     "sheet": "shy.png",
+     "frames": 4,
+     "fps": 2.2,
+     "playback": "loop",
+     "foot": 0.026
+    },
+    "think": {
+     "sheet": "think.png",
+     "frames": 4,
+     "fps": 1.3,
+     "playback": "loop",
+     "foot": 0.029
+    },
+    "listen": {
+     "sheet": "listen.png",
+     "frames": 4,
+     "fps": 1.4,
+     "playback": "loop",
+     "foot": 0.031
+    },
+    "dizzy": {
+     "sheet": "dizzy.png",
+     "frames": 4,
+     "fps": 4,
+     "playback": "loop",
+     "foot": 0.018
+    },
+    "sulk": {
+     "sheet": "sulk.png",
+     "frames": 4,
+     "fps": 1.2,
+     "playback": "loop",
+     "foot": 0.026
+    },
+    "tickle": {
+     "sheet": "tickle.png",
+     "frames": 4,
+     "fps": 4,
+     "playback": "loop",
+     "foot": 0.023
+    },
+    "tail": {
+     "sheet": "tail.png",
+     "frames": 4,
+     "fps": 3,
+     "playback": "once",
+     "frameMs": [
+      450,
+      650,
+      900,
+      1100
+     ],
+     "foot": 0.026
+    },
+    "peace": {
+     "sheet": "peace.png",
+     "frames": 4,
+     "fps": 2,
+     "playback": "loop",
+     "foot": 0.026
+    },
+    "spin": {
+     "sheet": "spin.png",
+     "frames": 4,
+     "fps": 7,
+     "playback": "loop",
+     "foot": 0.026
+    },
+    "dance": {
+     "sheet": "dance.png",
+     "frames": 4,
+     "fps": 4,
+     "playback": "loop",
+     "foot": 0.026
+    },
+    "aah": {
+     "sheet": "aah.png",
+     "frames": 4,
+     "fps": 2,
+     "playback": "loop",
+     "foot": 0.026
+    },
+    "celebrate": {
+     "sheet": "celebrate.png",
+     "frames": 4,
+     "fps": 4,
+     "playback": "loop",
+     "foot": 0.026
+    },
+    "love": {
+     "sheet": "love.png",
+     "frames": 4,
+     "fps": 1.6,
+     "playback": "loop",
+     "foot": 0.026
+    },
+    "surprise": {
+     "sheet": "surprise.png",
+     "frames": 4,
+     "fps": 3,
+     "playback": "once",
+     "frameMs": [
+      450,
+      600,
+      700,
+      1300
+     ],
+     "foot": 0.026
+    },
+    "proud": {
+     "sheet": "proud.png",
+     "frames": 4,
+     "fps": 2,
+     "playback": "loop",
+     "foot": 0.026
+    },
+    "angry": {
+     "sheet": "angry.png",
+     "frames": 4,
+     "fps": 3,
+     "playback": "loop",
+     "foot": 0.026
+    },
+    "cry": {
+     "sheet": "cry.png",
+     "frames": 4,
+     "fps": 2.5,
+     "playback": "loop",
+     "foot": 0.026
+    },
+    "sneeze": {
+     "sheet": "sneeze.png",
+     "frames": 4,
+     "fps": 3,
+     "playback": "once",
+     "frameMs": [
+      600,
+      300,
+      500,
+      700
+     ],
+     "foot": 0.026
+    },
+    "yawn": {
+     "sheet": "yawn.png",
+     "frames": 4,
+     "fps": 3,
+     "playback": "once",
+     "frameMs": [
+      800,
+      600,
+      600,
+      900
+     ],
+     "foot": 0.026
+    },
+    "carry": {
+     "sheet": "carry.png",
+     "frames": 4,
+     "fps": 6,
+     "playback": "loop",
+     "facing": "left",
+     "foot": 0.026
+    },
+    "tea": {
+     "sheet": "tea.png",
+     "frames": 4,
+     "fps": 1.4,
+     "playback": "loop",
+     "foot": 0.034
+    },
+    "read": {
+     "sheet": "read.png",
+     "frames": 4,
+     "fps": 1.2,
+     "playback": "loop",
+     "foot": 0.031
+    },
+    "spout": {
+     "sheet": "spout.png",
+     "frames": 4,
+     "fps": 3,
+     "playback": "once",
+     "frameMs": [
+      400,
+      750,
+      700,
+      1000
+     ],
+     "foot": 0.026
+    },
+    "typing": {
+     "sheet": "typing.png",
+     "frames": 4,
+     "fps": 2.4,
+     "playback": "loop",
+     "foot": 0.018
+    },
+    "gaming": {
+     "sheet": "gaming.png",
+     "frames": 4,
+     "fps": 3,
+     "playback": "loop",
+     "foot": 0.044
+    },
+    "music": {
+     "sheet": "music.png",
+     "frames": 4,
+     "fps": 2,
+     "playback": "loop",
+     "foot": 0.023
+    },
+    "coffee": {
+     "sheet": "coffee.png",
+     "frames": 4,
+     "fps": 1.4,
+     "playback": "loop",
+     "foot": 0.026
+    },
+    "pillow": {
+     "sheet": "pillow.png",
+     "frames": 4,
+     "fps": 1.2,
+     "playback": "loop",
+     "foot": 0.026
+    },
+    "cheer": {
+     "sheet": "cheer.png",
+     "frames": 4,
+     "fps": 4,
+     "playback": "loop",
+     "foot": 0.026
+    },
+    "talk": {
+     "sheet": "talk.png",
+     "frames": 4,
+     "fps": 6,
+     "playback": "loop",
+     "foot": 0.031
+    },
+    "nod": {
+     "sheet": "nod.png",
+     "frames": 4,
+     "fps": 4,
+     "playback": "loop",
+     "foot": 0.029
+    },
+    "pout": {
+     "sheet": "pout.png",
+     "frames": 4,
+     "fps": 1.4,
+     "playback": "loop",
+     "foot": 0.029
+    },
+    "curtsy": {
+     "sheet": "curtsy.png",
+     "frames": 4,
+     "fps": 3,
+     "playback": "once",
+     "frameMs": [
+      350,
+      450,
+      900,
+      800
+     ],
+     "foot": 0.029
+    },
+    "write": {
+     "sheet": "write.png",
+     "frames": 4,
+     "fps": 2,
+     "playback": "loop",
+     "foot": 0.031
+    },
+    "lookaround": {
+     "sheet": "lookaround.png",
+     "frames": 4,
+     "fps": 1.2,
+     "playback": "loop",
+     "foot": 0.026
+    },
+    "tailwag": {
+     "sheet": "tailwag.png",
+     "frames": 4,
+     "fps": 4,
+     "playback": "loop",
+     "foot": 0.029
+    },
+    "scratch": {
+     "sheet": "scratch.png",
+     "frames": 4,
+     "fps": 2,
+     "playback": "loop",
+     "foot": 0.029
+    },
+    "clap": {
+     "sheet": "clap.png",
+     "frames": 4,
+     "fps": 5,
+     "playback": "loop",
+     "foot": 0.029
+    },
+    "lounge": {
+     "sheet": "lounge.png",
+     "frames": 4,
+     "fps": 2,
+     "playback": "loop",
+     "foot": 0.062
+    },
+    "hug": {
+     "sheet": "hug.png",
+     "frames": 4,
+     "fps": 2,
+     "playback": "loop",
+     "foot": 0.029
+    },
+    "sigh": {
+     "sheet": "sigh.png",
+     "frames": 4,
+     "fps": 1.4,
+     "playback": "loop",
+     "foot": 0.029
+    },
+    "breathe": {
+     "sheet": "breathe.png",
+     "frames": 4,
+     "fps": 1.5,
+     "playback": "loop",
+     "foot": 0.029
+    }
+   }
+  }
+ }
+}

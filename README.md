@@ -380,7 +380,13 @@ checksum、这份制品实际跑过哪些动作。发布清单来自这些事实
 
 ## 协议
 
-[MIT](LICENSE)。可以商用、可以修改、可以再发布，保留版权声明即可。
+代码用 [MIT](LICENSE)。可以商用、可以修改、可以再发布，保留版权声明即可。
+
+**例外：鲸鱼娘桌宠（`pet/`）的美术素材不在 MIT 范围内。** `pet/assets/` 下的图片和 `pet/art/` 里的二创图
+按 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh-hans) 使用：只能非商业使用，
+转发时保留署名，改编后同样按 CC BY-NC-SA 4.0 发布。角色原作：上善无形「溟月」；DeepSeek 女仆版设计：ZipZipPipe；
+完整署名见 [`pet/assets/LICENSE.md`](pet/assets/LICENSE.md) 和各目录的 `CREDITS.md`。
+DeepSeek 名称与标识属于其所有者，本项目是非官方作品。
 
 这个程序会移动和删除文件。协议里的免责条款不是套话：先在一个 `managed_disposable` 小目录上跑
 `scan` + `rule preview`，看清楚会动哪些文件，再交给定时任务。
