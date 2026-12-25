@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import LocalAuthentication
 
 /// Settings and secrets for her AI brain (Pi running DeepSeek).
 enum BrainConfig {
@@ -12,14 +13,25 @@ enum BrainConfig {
 
     // MARK: key in the Keychain
 
-    static func loadKey() -> String? {
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                                kSecAttrAccount as String: account, kSecReturnData as String: true,
-                                kSecMatchLimit as String: kSecMatchLimitOne]
+    enum SavedKey { case missing, unavailable, found(String) }
+
+    static func loadKey(allowInteraction: Bool) -> SavedKey {
+        let context = LAContext()
+        context.interactionNotAllowed = !allowInteraction
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecUseAuthenticationContext as String: context
+        ]
         var out: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data,
-              let s = String(data: d, encoding: .utf8), !s.isEmpty else { return nil }
-        return s
+        let result = SecItemCopyMatching(query as CFDictionary, &out)
+        if result == errSecItemNotFound { return .missing }
+        guard result == errSecSuccess, let data = out as? Data,
+              let key = String(data: data, encoding: .utf8), !key.isEmpty else { return .unavailable }
+        return .found(key)
     }
 
     @discardableResult
@@ -36,8 +48,6 @@ enum BrainConfig {
                                 kSecAttrAccount as String: account]
         SecItemDelete(q as CFDictionary)
     }
-
-    static var hasKey: Bool { loadKey() != nil }
 
     // MARK: preferences
 
@@ -121,7 +131,7 @@ enum BrainConfig {
 /// personality instead of the coding-assistant prompt, and its own config
 /// folder so it never touches your ~/.pi.
 final class Brain {
-    enum Status: Equatable { case off, starting, ready, busy, failed(String) }
+    enum Status: Equatable { case off, locked, starting, ready, busy, failed(String) }
 
     private(set) var status: Status = .off { didSet { if status != oldValue { onStatus?(status) } } }
     var onStatus: ((Status) -> Void)?
@@ -131,6 +141,9 @@ final class Brain {
     var onReplyEnd: ((String?) -> Void)?
     /// A tool started (name, arguments): her body reacts to these.
     var onTool: ((String, [String: Any]) -> Void)?
+    /// A tool finished (name, its details).
+    var onToolEnd: ((String, [String: Any]) -> Void)?
+    var onLocalRequest: ((String, String) -> String?)?
     /// The extension asks you something (id, title, message).
     var onConfirm: ((String, String, String) -> Void)?
 
@@ -143,6 +156,9 @@ final class Brain {
     private var restarts = 0
     private var fake = false
     private var stopping = false
+    private var resetContext = false
+    private var sessionDay = ""
+    private var dayKey: String { fake ? "brainTestSessionDay" : "brainSessionDay" }
     /// Diagnostics: bytes read from Pi, and how many of its first lines were logged.
     private(set) var bytesIn = 0
     private var linesLogged = 0
@@ -152,15 +168,47 @@ final class Brain {
 
     // MARK: lifecycle
 
-    /// Starts Pi. `fake` uses a scripted stand-in model (for testing without a key).
-    func start(fake: Bool = false) {
-        guard process == nil else { return }
+    private let readKey: (Bool) -> BrainConfig.SavedKey
+    private var pendingStart: UUID?
+    private(set) var keyHint = ""
+
+    init(readKey: @escaping (Bool) -> BrainConfig.SavedKey = BrainConfig.loadKey) {
+        self.readKey = readKey
+    }
+
+    /// A Keychain prompt can stay open indefinitely. Keep the menu and local
+    /// tools responsive and discard late replies after stop or restart.
+    func start(fake: Bool = false, allowInteraction: Bool = false) {
+        guard process == nil, pendingStart == nil else { return }
         self.fake = fake
         stopping = false
+        if fake {
+            launch(key: nil)
+            return
+        }
+        let request = UUID()
+        pendingStart = request
+        status = .starting
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, readKey] in
+            let result = readKey(allowInteraction)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.pendingStart == request else { return }
+                self.pendingStart = nil
+                self.keyHint = ""
+                switch result {
+                case .missing: self.status = .off
+                case .unavailable: self.status = .locked
+                case .found(let key):
+                    self.keyHint = "已保存在钥匙串：\(key.prefix(5))…\(key.suffix(4))"
+                    self.launch(key: key)
+                }
+            }
+        }
+    }
+
+    private func launch(key: String?) {
         guard let pi = BrainConfig.findPi() else { status = .failed("没找到 pi（Pi 编程代理）"); return }
         guard let files = BrainConfig.bundled else { status = .failed("App 里缺少大脑文件"); return }
-        let key = BrainConfig.loadKey()
-        if !fake && key == nil { status = .off; return }
 
         let dir = BrainConfig.dir
         let agentDir = dir.appendingPathComponent("agent")
@@ -192,9 +240,9 @@ final class Brain {
 
         // One conversation per day: memory.md carries what matters across days.
         let d = UserDefaults.standard
-        let dayKey = fake ? "brainTestSessionDay" : "brainSessionDay"
-        let sameDay = d.string(forKey: dayKey) == Life.today()
-        d.set(Life.today(), forKey: dayKey)
+        sessionDay = Life.today()
+        let sameDay = d.string(forKey: dayKey) == sessionDay
+        resetContext = false
 
         var args = ["--mode", "rpc",
                     "--system-prompt", brainFiles.appendingPathComponent("soul.md").path,
@@ -283,6 +331,8 @@ final class Brain {
     }
 
     func stop() {
+        pendingStart = nil
+        keyHint = ""
         stopping = true
         try? stdin?.close()
         if let p = process, p.isRunning {
@@ -295,6 +345,7 @@ final class Brain {
 
     /// The app is quitting: end Pi right away.
     func shutdown() {
+        pendingStart = nil
         stopping = true
         try? stdin?.close()
         if let p = process, p.isRunning { p.terminate() }
@@ -304,7 +355,17 @@ final class Brain {
 
     func restart(fake: Bool = false) {
         stop()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.start(fake: fake) }
+        scheduleStart(after: 0.5, fake: fake)
+    }
+
+    private func scheduleStart(after delay: TimeInterval, fake: Bool) {
+        let request = UUID()
+        pendingStart = request
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.pendingStart == request else { return }
+            self.pendingStart = nil
+            self.start(fake: fake)
+        }
     }
 
     private func ended(_ proc: Process, code: Int32) {
@@ -317,7 +378,7 @@ final class Brain {
         if restarts < 3 {
             restarts += 1
             status = .starting
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(restarts * 3)) { self.start(fake: self.fake) }
+            scheduleStart(after: Double(restarts * 3), fake: fake)
         } else {
             status = .failed("pi 退出了（\(code)），看 ~/.dustkeeper-pet/brain/brain.log")
         }
@@ -344,7 +405,14 @@ final class Brain {
         status = .busy
         replyStarted = false
         replyError = nil
-        send(["type": "prompt", "message": text])
+        if sessionDay != Life.today() || resetContext {
+            resetContext = false
+            sessionDay = Life.today()
+            pendingPrompt = text
+            send(["type": "new_session"])
+        } else {
+            send(["type": "prompt", "message": text])
+        }
         return true
     }
 
@@ -354,7 +422,13 @@ final class Brain {
         send(["type": "extension_ui_response", "id": id, "confirmed": yes])
     }
 
-    func newSession() { send(["type": "new_session"]) }
+    private var pendingPrompt: String?
+
+    func forgetContext() {
+        UserDefaults.standard.removeObject(forKey: dayKey)
+        resetContext = true
+        if status == .busy { abort() }
+    }
 
     private func send(_ obj: [String: Any]) {
         guard let h = stdin else { return }
@@ -394,7 +468,15 @@ final class Brain {
         case "response":
             let cmd = m["command"] as? String ?? ""
             let ok = m["success"] as? Bool ?? false
-            if cmd == "get_state" && ok {
+            if cmd == "new_session", let text = pendingPrompt {
+                pendingPrompt = nil
+                if ok, !resetContext {
+                    send(["type": "prompt", "message": text])
+                } else {
+                    resetContext = true
+                    finishReply(error: "会话更新中，请再说一次")
+                }
+            } else if cmd == "get_state" && ok {
                 restarts = 0
                 status = .ready
             } else if cmd == "prompt" && !ok {
@@ -407,6 +489,7 @@ final class Brain {
             guard let ev = m["assistantMessageEvent"] as? [String: Any], (ev["type"] as? String) == "text_delta",
                   let delta = ev["delta"] as? String, !delta.isEmpty else { return }
             if !replyStarted {
+                if !resetContext { UserDefaults.standard.set(sessionDay, forKey: dayKey) }
                 replyStarted = true
                 onReplyStart?()
             }
@@ -423,6 +506,14 @@ final class Brain {
         case "tool_execution_start":
             let name = m["toolName"] as? String ?? ""
             onTool?(name, m["args"] as? [String: Any] ?? [:])
+        case "tool_execution_end":
+            let name = m["toolName"] as? String ?? ""
+            let details = (m["result"] as? [String: Any])?["details"] as? [String: Any] ?? [:]
+            // A tool that asks the model by itself (pet_search) says what that cost.
+            if let usd = (details["usd"] as? NSNumber)?.doubleValue, usd > 0, usd < 1, !fake {
+                BrainConfig.addSpent(usd)
+            }
+            onToolEnd?(name, details)
         case "agent_settled":
             finishReply(error: replyError)
         case "extension_ui_request":
@@ -430,6 +521,9 @@ final class Brain {
             let id = m["id"] as? String ?? ""
             if method == "confirm" {
                 onConfirm?(id, m["title"] as? String ?? "", m["message"] as? String ?? "")
+            } else if method == "input", !resetContext,
+                      let value = onLocalRequest?(m["title"] as? String ?? "", m["placeholder"] as? String ?? "") {
+                send(["type": "extension_ui_response", "id": id, "value": value])
             } else if ["select", "input", "editor"].contains(method) {
                 send(["type": "extension_ui_response", "id": id, "cancelled": true])
             }

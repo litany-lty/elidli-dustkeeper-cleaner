@@ -17,9 +17,32 @@ struct Candidate: Codable, Identifiable, Hashable {
     var bytes: Int64
     var size_exact: Bool
     var selected: Bool
+    var keep_path: String?
+}
+
+struct SpaceItem: Codable, Identifiable {
+    var group: String
+    var name: String
+    var path: String
+    var bytes: Int64
+    var delta_bytes: Int64
+    var exact: Bool
+    var anomaly: Bool
+    var id: String { [group, path, name].joined(separator: "\0") }
+}
+
+struct SpaceReport: Codable {
+    var scanned_at: Date
+    var previous_at: Date?
+    var total_bytes: Int64
+    var items: [SpaceItem]
 }
 
 struct ForageMenu: Codable {
+    var snapshot_id: String?
+    var snack_digest_hours: Int?
+    var meal_digest_days: Int?
+    var space: SpaceReport?
     var scanned_at: Date
     var home: String
     var duration_ms: Int64
@@ -32,6 +55,7 @@ struct Bite: Codable, Hashable {
     var stored: String
     var bytes: Int64
     var gone: Bool?
+    var restored_to: String?
 }
 
 struct StomachEntry: Codable, Identifiable, Hashable {
@@ -47,6 +71,8 @@ struct StomachEntry: Codable, Identifiable, Hashable {
     var bites: [Bite]?
     var state: String
     var note: String?
+    var batch_id: String?
+    var digest_paused: Bool?
 }
 
 struct SkipItem: Codable, Hashable {
@@ -67,12 +93,19 @@ struct DigestResult: Codable {
     var digested: [StomachEntry]?
     var bytes: Int64
     var errors: [SkipItem]?
+    var free_change: Int64?
 }
 
 struct SpitResult: Codable {
     var entry: StomachEntry?
+    var entries: [StomachEntry]?
+    var restored_paths: [String]?
     var skipped: [SkipItem]?
 }
+
+struct IgnoredResult: Decodable { let ignored: [String] }
+struct ProtectedResult: Decodable { let paths: [String] }
+struct UnprotectedResult: Decodable { let ok: Bool }
 
 struct PetStatus: Codable {
     struct MenuInfo: Codable {
@@ -85,6 +118,7 @@ struct PetStatus: Codable {
         var count: Int
         var bytes: Int64
         var next_digest_at: Date?
+        var paused: Int?
     }
     struct DiskInfo: Codable {
         var free: Int64
@@ -104,6 +138,7 @@ struct PetStatus: Codable {
     var stomach: StomachInfo
     var disk: DiskInfo
     var auto_snacks: Bool
+    var auto_relief: Bool?
 
     var isHungry: Bool { mood == "hungry" || mood == "starving" }
     func totals(_ tier: String) -> Totals { menu.totals[tier] ?? Totals(count: 0, bytes: 0) }
@@ -135,10 +170,23 @@ struct CLIError: Codable, Error, LocalizedError {
 
 enum Fmt {
     static func bytes(_ n: Int64) -> String {
+        if n == 0 { return "0 KB" }
         let f = ByteCountFormatter()
         f.countStyle = .file
         f.allowedUnits = [.useKB, .useMB, .useGB, .useTB]
         return f.string(fromByteCount: n)
+    }
+
+    static func diskUsage(remaining: Double) -> String {
+        let used = Int(((1 - remaining) * 100).rounded())
+        if used == 100 && remaining > 0 { return "已用超过 99%" }
+        return "已用 \(used)%"
+    }
+
+    static func diskChange(_ delta: Int64?) -> String {
+        guard let delta else { return "" }
+        if delta == 0 { return " · 可用空间暂未变化" }
+        return " · 可用空间净变化 " + (delta > 0 ? "+" : "−") + bytes(abs(delta))
     }
 
     static func when(_ d: Date) -> String {
@@ -169,12 +217,12 @@ func makeDecoder() -> JSONDecoder {
     let d = JSONDecoder()
     let plain = ISO8601DateFormatter()
     plain.formatOptions = [.withInternetDateTime]
-    let frac = try! NSRegularExpression(pattern: "\\.\\d+")
+    let fractional = ISO8601DateFormatter()
+    fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     d.dateDecodingStrategy = .custom { decoder in
         let c = try decoder.singleValueContainer()
         let s = try c.decode(String.self)
-        let stripped = frac.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
-        if let date = plain.date(from: stripped) { return date }
+        if let date = fractional.date(from: s) ?? plain.date(from: s) { return date }
         throw DecodingError.dataCorruptedError(in: c, debugDescription: "bad date \(s)")
     }
     return d

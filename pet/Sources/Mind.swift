@@ -220,6 +220,9 @@ struct NoteView: View {
     let tilt: Double
     var close: () -> Void
 
+    static let cardWidth: CGFloat = 168
+    static let margin: CGFloat = 12
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(text)
@@ -233,7 +236,7 @@ struct NoteView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 11)
-        .frame(width: 168, alignment: .leading)
+        .frame(width: NoteView.cardWidth, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 3)
                 .fill(LinearGradient(colors: [Color(red: 1, green: 0.95, blue: 0.62), Color(red: 1, green: 0.91, blue: 0.5)],
@@ -247,7 +250,7 @@ struct NoteView: View {
                 .offset(y: -5)
         }
         .rotationEffect(.degrees(tilt))
-        .padding(12)
+        .padding(Self.margin)
         .contentShape(Rectangle())
         .onTapGesture { close() }
         .help("点一下收起")
@@ -261,23 +264,31 @@ final class NoteBoard {
         let panel: FloatingPanel
         let host: NSHostingView<NoteView>
         let text: String
+        let tilt: Double
+        let cardHeight: CGFloat
         var work: DispatchWorkItem?
     }
     private var notes: [Note] = []
+    private var passthroughTimer: Timer?
+
+    deinit { passthroughTimer?.invalidate() }
 
     var count: Int { notes.count }
 
     func add(_ text: String, minutes: Double, near head: NSPoint, screen: NSScreen?) {
         if notes.count >= 3 { remove(notes[0].panel) }
+        let tilt = Double.random(in: -3...3)
         let panel = FloatingPanel(size: NSSize(width: 10, height: 10), mouse: true)
-        let host = NSHostingView(rootView: NoteView(text: text, tilt: Double.random(in: -3...3)) {})
-        host.rootView = NoteView(text: text, tilt: host.rootView.tilt) { [weak self, weak panel] in
+        panel.ignoresMouseEvents = true
+        let host = NSHostingView(rootView: NoteView(text: text, tilt: tilt) {})
+        host.rootView = NoteView(text: text, tilt: tilt) { [weak self, weak panel] in
             guard let p = panel else { return }
             self?.remove(p)
         }
         panel.contentView = host
         host.layoutSubtreeIfNeeded()
         let size = host.fittingSize
+        let cardHeight = size.height - NoteView.margin * 2
         // Beside her head, a little apart from the other notes.
         var x = head.x + 46 + CGFloat(notes.count) * 26
         var y = head.y - size.height * 0.4 - CGFloat(notes.count) * 18
@@ -288,13 +299,14 @@ final class NoteBoard {
         }
         panel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
         fade(panel, in: true, duration: 0.3)
-        var note = Note(panel: panel, host: host, text: text, work: nil)
+        var note = Note(panel: panel, host: host, text: text, tilt: tilt, cardHeight: cardHeight, work: nil)
         let work = DispatchWorkItem { [weak self, weak panel] in
             guard let p = panel else { return }
             self?.remove(p)
         }
         note.work = work
         notes.append(note)
+        startPassthrough()
         DispatchQueue.main.asyncAfter(deadline: .now() + max(1, minutes) * 60, execute: work)
     }
 
@@ -302,7 +314,52 @@ final class NoteBoard {
         guard let i = notes.firstIndex(where: { $0.panel === panel }) else { return }
         notes[i].work?.cancel()
         notes.remove(at: i)
+        panel.ignoresMouseEvents = true
+        if notes.isEmpty { stopPassthrough() }
         fade(panel, in: false, duration: 0.25)
+    }
+
+    /// A note window has a 12-point margin for its shadow. Only the card should
+    /// take clicks; the transparent margin falls through to whatever is below.
+    private func startPassthrough() {
+        guard passthroughTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 25, repeats: true) { [weak self] _ in self?.updatePassthrough() }
+        timer.tolerance = timer.timeInterval * 0.3
+        RunLoop.main.add(timer, forMode: .common)
+        passthroughTimer = timer
+        updatePassthrough()
+    }
+
+    private func stopPassthrough() {
+        passthroughTimer?.invalidate()
+        passthroughTimer = nil
+    }
+
+    private func updatePassthrough() {
+        let mouse = NSEvent.mouseLocation
+        for note in notes {
+            let frame = note.panel.frame
+            let ignore: Bool
+            if frame.contains(mouse) {
+                let point = note.panel.convertPoint(fromScreen: mouse)
+                ignore = !isOnCard(point, frame: frame, tilt: note.tilt, cardHeight: note.cardHeight)
+            } else {
+                ignore = true
+            }
+            if note.panel.ignoresMouseEvents != ignore { note.panel.ignoresMouseEvents = ignore }
+        }
+    }
+
+    private func isOnCard(_ p: NSPoint, frame: NSRect, tilt: Double, cardHeight: CGFloat) -> Bool {
+        let dx = p.x - frame.width / 2
+        let dy = p.y - frame.height / 2
+        let a = CGFloat(tilt) * .pi / 180
+        let x = dx * cos(a) - dy * sin(a)
+        let y = dx * sin(a) + dy * cos(a)
+        let halfW = NoteView.cardWidth / 2
+        let halfH = cardHeight / 2
+        // A little slack for the rounded corners, antialiasing and the tape.
+        return abs(x) <= halfW + 1 && y >= -halfH - 1 && y <= halfH + 5
     }
 
     func clear() { notes.map { $0.panel }.forEach { remove($0) } }

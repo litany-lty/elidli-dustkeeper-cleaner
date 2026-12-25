@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // Config is ~/.dustkeeper-pet/config.json. Every field has a safe default, so
@@ -24,6 +26,8 @@ type Config struct {
 	MealDigestDays int `json:"meal_digest_days"`
 	// AutoSnacks lets the pet eat snacks without asking.
 	AutoSnacks bool `json:"auto_snacks"`
+	// Opt in separately from moving snacks to the recoverable stomach.
+	AutoRelief bool `json:"auto_relief"`
 }
 
 func defaultConfig() Config {
@@ -32,15 +36,28 @@ func defaultConfig() Config {
 
 // Env is everything forage needs from the outside world. Tests replace it.
 type Env struct {
-	Home    string
-	DataDir string
-	Now     func() time.Time
-	Config  Config
-	Sys     System
+	Home      string
+	DataDir   string
+	Now       func() time.Time
+	Config    Config
+	Sys       System
+	fromDisk  bool
+	inputHome string
+	avoid     []string
+	userAvoid []string
+	choices   preferences
+
+	// Tests may point the Blender cache lookup at a disposable directory.
+	blenderCacheOverride string
 }
 
 // NewEnv builds the real environment for home (empty = current user).
 func NewEnv(home string) (*Env, error) {
+	return NewEnvWithData(home, "")
+}
+
+// NewEnvWithData selects the data directory before loading its config.
+func NewEnvWithData(home, data string) (*Env, error) {
 	if home == "" {
 		h, err := os.UserHomeDir()
 		if err != nil {
@@ -52,15 +69,45 @@ func NewEnv(home string) (*Env, error) {
 	if err != nil {
 		return nil, err
 	}
-	if real, err := filepath.EvalSymlinks(home); err == nil {
-		home = real
+	inputHome := home
+	home, err = filepath.EvalSymlinks(home)
+	if err != nil || home == "/" {
+		return nil, errors.New("无法确定用户目录")
+	}
+	if data == "" {
+		data = filepath.Join(home, ".dustkeeper-pet")
+	} else {
+		data, err = filepath.Abs(data)
+		if err != nil {
+			return nil, err
+		}
+		// A command launched via /var or /tmp on macOS may refer to a
+		// canonical home under /private. Resolve the existing parent only.
+		parent := filepath.Dir(data)
+		for {
+			real, err := filepath.EvalSymlinks(parent)
+			if err == nil {
+				rel, _ := filepath.Rel(parent, data)
+				data = filepath.Join(real, rel)
+				break
+			}
+			if !errors.Is(err, os.ErrNotExist) || parent == "/" {
+				return nil, err
+			}
+			parent = filepath.Dir(parent)
+		}
+	}
+	if contains(data, home) || !plainPath(data, true) {
+		return nil, errors.New("数据目录不能包含用户目录或经过符号链接")
 	}
 	env := &Env{
-		Home:    home,
-		DataDir: filepath.Join(home, ".dustkeeper-pet"),
-		Now:     time.Now,
-		Config:  defaultConfig(),
-		Sys:     realSystem{},
+		Home:      home,
+		DataDir:   data,
+		fromDisk:  true,
+		inputHome: inputHome,
+		Now:       time.Now,
+		Config:    defaultConfig(),
+		Sys:       realSystem{},
 	}
 	if err := env.loadConfig(); err != nil {
 		return nil, err
@@ -78,8 +125,12 @@ func (e *Env) lockPath() string       { return filepath.Join(e.DataDir, "lock") 
 func (e *Env) rel(p ...string) string { return filepath.Join(append([]string{e.Home}, p...)...) }
 
 func (e *Env) loadConfig() error {
+	if !plainPath(e.configPath(), true) {
+		return errors.New("配置文件路径不安全")
+	}
 	b, err := os.ReadFile(e.configPath())
 	if errors.Is(err, os.ErrNotExist) {
+		e.Config = defaultConfig()
 		return nil
 	}
 	if err != nil {
@@ -95,13 +146,15 @@ func (e *Env) loadConfig() error {
 	if cfg.MealDigestDays < 1 {
 		cfg.MealDigestDays = 1
 	}
+	if cfg.SnackDigestHours > 24*365*100 || cfg.MealDigestDays > 365*100 {
+		return errors.New("保留时间超过可用范围")
+	}
 	e.Config = cfg
 	return nil
 }
 
-// builtinProtect are home-relative paths forage never eats and never walks
-// into. Library is handled separately: only named cache folders inside it
-// are ever considered.
+// builtinProtect excludes these paths from regular scans and all cleanup.
+// Manual inventory can inspect metadata in Codex and ChatGPT work folders.
 var builtinProtect = []string{
 	".ssh", ".gnupg", ".aws", ".kube", ".docker", ".config", ".password-store",
 	".gitconfig", ".netrc", ".npmrc", ".zshrc", ".zprofile", ".zshenv", ".bashrc", ".bash_profile", ".profile",
@@ -114,42 +167,102 @@ var builtinProtect = []string{
 	"Library/Containers", "Library/Group Containers", "Library/Mail", "Library/Messages", "Library/Photos",
 }
 
-// isProtected reports whether p is, or is inside, a protected path.
-func (e *Env) isProtected(p string) bool {
-	for _, q := range e.protectList() {
-		if p == q || strings.HasPrefix(p, q+string(filepath.Separator)) {
-			return true
+// plainPath refuses symlinks in any component, including an alias to a
+// second path within the same home. Missing tails are allowed for restores.
+func plainPath(p string, allowMissing bool) bool {
+	if !filepath.IsAbs(p) || filepath.Clean(p) != p {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(p)
+	if err == nil {
+		return resolved == p
+	}
+	if allowMissing && errors.Is(err, os.ErrNotExist) && p != "/" {
+		// EvalSymlinks also reports ENOENT for a dangling symlink.
+		if _, statErr := os.Lstat(p); errors.Is(statErr, os.ErrNotExist) {
+			return plainPath(filepath.Dir(p), true)
 		}
-		// A protected path inside p means p cannot be eaten as a whole.
-		if strings.HasPrefix(q, p+string(filepath.Separator)) {
+	}
+	return false
+}
+
+// Compare conservatively on case-insensitive, Unicode-normalising volumes.
+// Only the original spelling ever reaches the filesystem.
+func pathKey(p string) string { return strings.ToLower(norm.NFC.String(filepath.Clean(p))) }
+func contains(base, p string) bool {
+	base, p = pathKey(base), pathKey(p)
+	return base == "/" || base == p || strings.HasPrefix(p, base+"/")
+}
+
+func overlaps(a, b string) bool { return contains(a, b) || contains(b, a) }
+
+func (e *Env) protected(p string, whole bool) bool {
+	return protectedBy(e.avoid, p, whole)
+}
+
+func protectedBy(roots []string, p string, whole bool) bool {
+	key := pathKey(p)
+	for _, q := range roots {
+		if q == "/" || key == q || strings.HasPrefix(key, q+"/") || whole && strings.HasPrefix(q, key+"/") {
 			return true
 		}
 	}
 	return false
 }
 
-func (e *Env) protectList() []string {
-	out := make([]string, 0, len(builtinProtect)+len(e.Config.Protect))
-	for _, r := range builtinProtect {
-		out = append(out, e.rel(r))
+func (e *Env) isProtected(p string) bool { return e.protected(p, true) }
+
+func (e *Env) loadProtection() error {
+	prefs, err := readPreferences(e)
+	if err != nil {
+		return err
 	}
-	for _, r := range e.Config.Protect {
+	e.choices = prefs
+	e.avoid = []string{pathKey(e.DataDir)}
+	custom := append([]string{}, e.Config.Protect...)
+	for p, choice := range prefs.Paths {
+		if choice.Always {
+			custom = append(custom, p)
+		}
+	}
+	for _, r := range custom {
 		if r == "" {
 			continue
 		}
-		if strings.HasPrefix(r, "~/") {
-			r = r[2:]
+		if r == "~" {
+			r = e.Home
 		}
 		if !filepath.IsAbs(r) {
-			r = e.rel(r)
+			r = e.rel(strings.TrimPrefix(r, "~/"))
 		}
-		out = append(out, filepath.Clean(r))
+		e.avoid = append(e.avoid, pathKey(r))
+		if q, err := filepath.EvalSymlinks(r); err == nil && q != r {
+			e.avoid = append(e.avoid, pathKey(q))
+		}
 	}
-	return out
+	// Manual render inventory honours user exclusions even inside an
+	// otherwise never-clean location. All mutation paths use the full list.
+	e.userAvoid = e.avoid
+	for _, r := range builtinProtect {
+		e.avoid = append(e.avoid, pathKey(e.rel(r)))
+	}
+	return nil
 }
 
-// insideHome reports whether p is strictly inside home.
+// Translate the exact spelling of the home supplied by the caller, e.g.
+// /var/folders -> /private/var/folders. Do not resolve anything below home:
+// every component of the remaining path still goes through plainPath.
+func (e *Env) homePath(p string) string {
+	if e.inputHome != "" && e.inputHome != e.Home && strings.HasPrefix(p, e.inputHome+"/") {
+		return e.Home + p[len(e.inputHome):]
+	}
+	return p
+}
+
 func (e *Env) insideHome(p string) bool {
-	p = filepath.Clean(p)
-	return strings.HasPrefix(p, e.Home+string(filepath.Separator))
+	return filepath.Clean(p) == p && strings.HasPrefix(p, e.Home+"/")
+}
+
+func (e *Env) canList(p string) bool {
+	return (p == e.Home || e.insideHome(p)) && !e.protected(p, false) && plainPath(p, false)
 }

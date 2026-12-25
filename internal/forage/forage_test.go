@@ -22,6 +22,7 @@ func (s fakeSys) GitState(dir string) (bool, bool, string) {
 	}
 	return true, false, ""
 }
+func (fakeSys) Open(string, bool) (bool, bool)    { return false, true }
 func (fakeSys) LastUsed(string) (time.Time, bool) { return time.Time{}, false }
 
 func init() {
@@ -141,7 +142,7 @@ func buildHome(fx *fixture) {
 	fx.file("Library/Caches/com.apple.Safari/Cache.db", 80<<10) // system cache: never
 	fx.age("Library/Caches/com.apple.Safari", 30)
 	fx.file("Library/Caches/com.busy.app/blob", 80<<10) // in use right now
-	fx.file(".npm/_cacache/content/aa", 40<<10)
+	fx.file(".npm/_cacache/content-v2/sha512/aa/bb/"+strings.Repeat("c", 124), 40<<10)
 	fx.age(".npm", 3)
 	fx.file("Library/Logs/OldApp/a.log", 20<<10)
 	fx.age("Library/Logs/OldApp", 40)
@@ -196,9 +197,11 @@ func buildHome(fx *fixture) {
 
 	// Stale project with node_modules, and an active one
 	fx.file("IdeaProjects/old-site/package.json", 100)
+	fx.file("IdeaProjects/old-site/package-lock.json", 100)
 	fx.file("IdeaProjects/old-site/node_modules/react/index.js", 20<<10)
 	fx.age("IdeaProjects/old-site", 90)
 	fx.file("IdeaProjects/live-site/package.json", 100)
+	fx.file("IdeaProjects/live-site/package-lock.json", 100)
 	fx.file("IdeaProjects/live-site/node_modules/react/index.js", 20<<10)
 	fx.age("IdeaProjects/live-site/node_modules", 90)
 	fx.file("IdeaProjects/live-site/src/app.js", 100) // edited today
@@ -228,10 +231,10 @@ func TestScanFindsTheRightFood(t *testing.T) {
 	buildHome(fx)
 	m := fx.scan()
 
-	fx.want(m, "Library/Caches/JetBrains", TierSnack, KindCache)
-	fx.want(m, "Library/Caches/qoder-updater", TierSnack, KindCache)
+	fx.want(m, "Library/Caches/JetBrains", TierMaybe, KindCache)
+	fx.want(m, "Library/Caches/qoder-updater", TierMaybe, KindCache)
 	fx.want(m, ".npm/_cacache", TierSnack, KindCache)
-	fx.want(m, "Library/Logs/OldApp", TierSnack, KindLogs)
+	fx.want(m, "Library/Logs/OldApp", TierMaybe, KindLogs)
 	fx.want(m, "Downloads/ChatGPT.dmg", TierMeal, KindInstaller)
 	fx.want(m, "Downloads/Qoder Installer.app", TierMeal, KindInstaller)
 	fx.want(m, "java_error_in_idea.hprof", TierMeal, KindCrashDump)
@@ -286,6 +289,11 @@ func TestScanFindsTheRightFood(t *testing.T) {
 func TestEatSpitAndDigest(t *testing.T) {
 	fx := newFixture(t)
 	buildHome(fx)
+	// A read-only cache folder has to be present at scan time. Injecting
+	// new data after staging must block even an immediate manual digest.
+	if err := os.Chmod(fx.p(".npm/_cacache/content-v2/sha512/aa/bb"), 0555); err != nil {
+		t.Fatal(err)
+	}
 	m := fx.scan()
 	before := GetStatus(fx.env).Fullness
 
@@ -301,8 +309,8 @@ func TestEatSpitAndDigest(t *testing.T) {
 			t.Fatalf("--snacks ate a %s", e.Tier)
 		}
 	}
-	if exists(fx.p("Library/Caches/JetBrains")) {
-		t.Fatal("eaten cache still in place")
+	if exists(fx.p(".npm/_cacache")) || !exists(fx.p("Library/Caches/JetBrains")) || !exists(fx.p("Library/Caches/qoder-updater")) {
+		t.Fatal("automatic staging crossed the cache allowlist")
 	}
 	if exists(fx.p("Downloads/ChatGPT.dmg")) == false {
 		t.Fatal("a meal was eaten without being chosen")
@@ -336,22 +344,16 @@ func TestEatSpitAndDigest(t *testing.T) {
 	if err != nil || len(d.Digested) != 0 {
 		t.Fatalf("digested too early: %+v %v", d, err)
 	}
-	jb := r.Eaten[0]
-	stored := jb.Bites[0].Stored
-	_ = os.Chmod(filepath.Dir(stored), 0o700)
-	// read-only folder inside, like Go's module cache
-	ro := filepath.Join(stored, "ro")
-	_ = os.MkdirAll(ro, 0o755)
-	_ = os.WriteFile(filepath.Join(ro, "f"), []byte("x"), 0o444)
-	_ = os.Chmod(ro, 0o555)
-	d, err = Digest(fx.env, []string{jb.ID})
+	cache := r.Eaten[0]
+	stored := cache.Bites[0].Stored
+	d, err = Digest(fx.env, []string{cache.ID})
 	if err != nil || len(d.Digested) != 1 || len(d.Errors) > 0 {
 		t.Fatalf("digest now: %+v %v", d, err)
 	}
 	if exists(stored) {
 		t.Fatal("digested item still on disk")
 	}
-	if _, _, err := Spit(fx.env, jb.ID); err == nil {
+	if _, _, err := Spit(fx.env, cache.ID); err == nil {
 		t.Fatal("spitting a digested item should fail")
 	}
 

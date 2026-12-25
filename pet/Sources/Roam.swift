@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 
 /// Somewhere she can stand: the bottom of the screen (just above the Dock)
 /// or the top edge of another app's window. Screen coordinates.
@@ -17,7 +18,27 @@ struct Platform {
         return min(max(x, x0 + m), x1 - m)
     }
     func contains(_ x: CGFloat, slack: CGFloat = 0) -> Bool { x >= x0 - slack && x <= x1 + slack }
-    func same(_ o: Platform?) -> Bool { o != nil && o!.window == window && (window != nil || abs(o!.y - y) < 1) }
+    func same(_ other: Platform?) -> Bool {
+        guard let other, other.window == window else { return false }
+        return window != nil || abs(other.y - y) < 1
+    }
+
+    /// Translate the rider and the supporting segment together. A resize
+    /// may actually remove the section beneath her feet.
+    func following(_ old: CGRect, to frame: CGRect, rider: CGFloat) -> (ledge: Platform, x: CGFloat)? {
+        let dx = frame.minX - old.minX
+        let x = rider + dx
+        var ledge = self
+        ledge.y = frame.maxY
+        ledge.x0 += dx
+        ledge.x1 += dx
+        if abs(frame.width - old.width) > 0.5 {
+            ledge.x0 = frame.minX + 16
+            ledge.x1 = frame.maxX - 16
+        }
+        guard ledge.width > 0, ledge.contains(x, slack: 4) else { return nil }
+        return (ledge, ledge.clamp(x))
+    }
 }
 
 /// The other apps' windows, as places to stand. Window positions are
@@ -84,10 +105,10 @@ enum Desk {
     }
 
     /// The bottom of the screen and the visible stretches of window tops on it.
-    static func platforms(on screen: NSScreen, excluding pid: pid_t, headroom: CGFloat) -> [Platform] {
+    static func platforms(on screen: NSScreen, excluding pid: pid_t, headroom: CGFloat, near x: CGFloat? = nil) -> [Platform] {
         let vf = screen.visibleFrame
         // Kept in from the sides of the screen far enough that she is never cut off by them.
-        let inset = max(8, headroom * 0.24)
+        let inset = min(vf.width / 2, max(8, headroom * 0.4))
         var out = [Platform(y: vf.minY, x0: vf.minX + inset, x1: vf.maxX - inset, window: nil)]
         let wins = windows(excluding: pid)
         for (i, w) in wins.enumerated() {
@@ -108,7 +129,9 @@ enum Desk {
                     return r
                 }
             }
-            if let best = segs.max(by: { ($0.1 - $0.0) < ($1.1 - $1.0) }), best.1 - best.0 >= 100 {
+            let useful = segs.filter { $0.1 - $0.0 >= 100 }
+            let beneath = x.flatMap { x in useful.first { x >= $0.0 && x <= $0.1 } }
+            if let best = beneath ?? useful.max(by: { ($0.1 - $0.0) < ($1.1 - $1.0) }) {
                 out.append(Platform(y: y, x0: best.0, x1: best.1, window: w.id, owner: w.owner))
             }
         }
@@ -127,7 +150,11 @@ final class Roamer {
     private let pid = ProcessInfo.processInfo.processIdentifier
 
     /// What she is standing on; nil while in the air (or held).
-    private(set) var platform: Platform?
+    private(set) var platform: Platform? {
+        didSet {
+            if oldValue?.window != platform?.window { stopRiding() }
+        }
+    }
     /// Where her feet are (or her bottom, sitting), in screen coordinates.
     private(set) var pos = NSPoint.zero
     private(set) var moving = false
@@ -143,14 +170,18 @@ final class Roamer {
     var onSettle: (() -> Void)?
     /// She landed, this hard (0.3 a hop ... 1.5 a long fall).
     var onLand: ((CGFloat) -> Void)?
+    /// The controller owns chat, menus, tasks and the user's last touch.
+    var mayStepAside: (() -> Bool)?
+    private var lastStepAside = -Double.infinity
 
     private var timer: Timer?
     private var tick: ((CGFloat) -> Bool)?
     private var finish: (() -> Void)?
-    private var last = Date()
+    private var last = CACurrentMediaTime()
     private var rideTimer: Timer?
     private var rideFrame: CGRect?
-    private var stillSince = Date()
+    private var stillSince = CACurrentMediaTime()
+    private var checkedLedge = CACurrentMediaTime()
 
     private var scale: CGFloat { stage.spriteSize / 128 }
 
@@ -158,6 +189,7 @@ final class Roamer {
         self.window = window
         self.stage = stage
         stage.onPose = { [weak self] in self?.replace() }
+        stage.onCrowded = { [weak self] side in self?.makeRoom(on: side) }
         sync()
     }
 
@@ -168,9 +200,9 @@ final class Roamer {
 
     func shutdown() {
         stop()
-        rideTimer?.invalidate()
-        rideTimer = nil
+        stopRiding()
         stage.onPose = nil
+        stage.onCrowded = nil
     }
 
     private var screen: NSScreen? {
@@ -183,7 +215,7 @@ final class Roamer {
 
     func platforms() -> [Platform] {
         guard let s = screen else { return [] }
-        var all = Desk.platforms(on: s, excluding: pid, headroom: stage.spriteSize * 1.05)
+        var all = Desk.platforms(on: s, excluding: pid, headroom: stage.spriteSize * 1.05, near: pos.x)
         if let t = testLedge { all.append(t) }
         return all
     }
@@ -220,6 +252,7 @@ final class Roamer {
     /// After launch: stand on whatever is under her (or on the bottom of the screen).
     func settle() {
         sync()
+        guard gravity else { platform = nil; return }
         guard let p = below(pos, slack: 40) else { return }
         platform = p
         put(NSPoint(x: p.clamp(pos.x, margin: 10), y: p.y))
@@ -233,15 +266,15 @@ final class Roamer {
         finish = then
         tick = step
         moving = true
-        last = Date()
-        let t = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] t in
-            guard let self = self, let step = self.tick else { t.invalidate(); return }
-            let now = Date()
-            let dt = CGFloat(min(0.05, now.timeIntervalSince(self.last)))
+        last = CACurrentMediaTime()
+        let t = Timer(timeInterval: 1.0 / (stage.savesEnergy ? 30 : 60), repeats: true) { [weak self] t in
+            guard let self = self, self.timer === t, let step = self.tick else { t.invalidate(); return }
+            let now = CACurrentMediaTime()
+            let dt = CGFloat(min(0.075, max(0, now - self.last)))
             self.last = now
             let done = step(dt)
             self.onMove?()
-            if done {
+            if done, self.timer === t {
                 t.invalidate()
                 self.timer = nil
                 self.tick = nil
@@ -282,19 +315,24 @@ final class Roamer {
         guard let p = platform else { then?(); return }
         let target = p.clamp(x, margin: 8)
         guard abs(target - pos.x) > 4 else { then?(); return }
-        sitting = false
+        standUp()
         let dir: CGFloat = target > pos.x ? 1 : -1
         stage.play(gait ?? (fast ? "run" : "walk"))
         stage.face(right: dir > 0)
         let base: CGFloat = gait != nil ? 54 : (fast ? 200 : 66)
         let speed = base * scale
+        var remaining = abs(target - pos.x)
+        var elapsed: CGFloat = 0
         run({ [weak self] dt in
             guard let self = self, let p = self.platform else { return true }
-            var x = self.pos.x + dir * speed * dt
-            let arrived = dir > 0 ? x >= target : x <= target
-            if arrived { x = target }
+            elapsed += dt
+            let pace = min(1, elapsed / 0.13, sqrt(remaining / (speed * 0.09)))
+            let step = remaining < 0.35 ? remaining : min(remaining, speed * pace * dt)
+            remaining -= step
+            let proposed = self.pos.x + dir * step
+            let x = p.clamp(proposed, margin: 8)
             self.put(NSPoint(x: x, y: p.y))
-            return arrived
+            return remaining <= 0 || dir * (proposed - x) > 0
         }, then: then)
     }
 
@@ -304,25 +342,28 @@ final class Roamer {
         hanging = false
         let s = pos, t = NSPoint(x: q.clamp(x, margin: 14), y: q.y)
         let dist = hypot(t.x - s.x, t.y - s.y)
-        let top = max(s.y, t.y) + (46 + dist * 0.12) * scale
-        let ctrl = NSPoint(x: (s.x + t.x) / 2, y: 2 * top - (s.y + t.y) / 2)
+        let high = max(s.y, t.y)
+        let ceiling = (screen?.visibleFrame.maxY ?? .greatestFiniteMagnitude) - stage.spriteSize
+        let top = max(high, min(ceiling, high + (46 + dist * 0.12) * scale))
+        let up = sqrt(top - s.y), down = sqrt(top - t.y)
+        let apex = up + down > 0 ? up / (up + down) : 0.5
         let flight = 0.42 + Double(dist) / 1500
-        stage.play("jump", restart: true)
-        stage.face(right: t.x > s.x)
+        let crouch = 0.16
+        stage.launch(right: t.x > s.x, crouch: crouch, flight: flight)
         platform = nil
-        var time = -0.16 // a crouch before she leaves the ground
+        var time = -crouch
         run({ [weak self] dt in
             guard let self = self else { return true }
             time += Double(dt)
             guard time > 0 else { return false }
             let k = CGFloat(min(1, time / flight))
-            let a = (1 - k) * (1 - k), b = 2 * (1 - k) * k, c = k * k
-            self.put(NSPoint(x: a * s.x + b * ctrl.x + c * t.x, y: a * s.y + b * ctrl.y + c * t.y))
+            let height = up - k * (up + down)
+            self.stage.fly(progress: k, apex: apex)
+            self.put(NSPoint(x: s.x + (t.x - s.x) * k, y: top - height * height))
             return k >= 1
         }, then: { [weak self] in
             guard let self = self else { return }
-            self.arrive(on: q, at: t, strength: t.y > s.y ? 0.35 : 0.6)
-            then?()
+            self.touchDown(on: q, at: t, strength: t.y > s.y ? 0.35 : 0.6, then: then)
         })
     }
 
@@ -351,8 +392,8 @@ final class Roamer {
             return done
         }, then: { [weak self] in
             guard let self = self else { return }
-            self.arrive(on: p, at: NSPoint(x: x, y: p.y), strength: min(1.5, 0.35 + vy / (1500 * self.scale)))
-            then?()
+            let strength = min(1.5, 0.35 + vy / (1500 * self.scale))
+            self.touchDown(on: p, at: NSPoint(x: x, y: p.y), strength: strength, then: then)
         })
     }
 
@@ -363,6 +404,7 @@ final class Roamer {
         let s = pos, t = NSPoint(x: q.clamp(x, margin: 14), y: q.y)
         let dist = hypot(t.x - s.x, t.y - s.y)
         let time = max(1.2, Double(dist / (150 * scale)))
+        let ceiling = max(s.y, t.y, (screen?.visibleFrame.maxY ?? .greatestFiniteMagnitude) - stage.spriteSize * 0.85)
         stage.play("swim")
         stage.face(right: t.x > s.x)
         platform = nil
@@ -376,27 +418,41 @@ final class Roamer {
             let wave = CGFloat(sin(kd * .pi * 4)) * 9 * (1 - k)
             let arc = CGFloat(sin(kd * .pi)) * 40
             let bob = (wave + arc) * self.scale
-            self.put(NSPoint(x: s.x + (t.x - s.x) * m, y: s.y + (t.y - s.y) * m + bob))
+            self.put(NSPoint(x: s.x + (t.x - s.x) * m, y: min(ceiling, s.y + (t.y - s.y) * m + bob)))
             return kd >= 1
         }, then: { [weak self] in
             guard let self = self else { return }
-            self.arrive(on: q, at: t, strength: 0.3)
-            then?()
+            self.touchDown(on: q, at: t, strength: 0.3, then: then)
         })
+    }
+
+    /// A window may move, be covered or disappear during a long swim.
+    /// Choose the surface actually beneath her before committing to a landing.
+    private func touchDown(on target: Platform, at point: NSPoint, strength: CGFloat, then: (() -> Void)?) {
+        if target.isGround {
+            arrive(on: target, at: point, strength: strength)
+        } else if let live = below(point, slack: 10), abs(live.y - point.y) <= 10 {
+            arrive(on: live, at: NSPoint(x: live.clamp(point.x), y: live.y), strength: strength)
+        } else if gravity {
+            fall(then: then)
+            return
+        } else {
+            onSettle?()
+        }
+        then?()
     }
 
     private func arrive(on q: Platform, at p: NSPoint, strength: CGFloat) {
         platform = q
-        put(p)
+        pos = p
         stage.play("land", restart: true) { [weak self] in self?.onSettle?() }
-        put(p)
         onLand?(strength)
         startRiding()
     }
 
     /// Sit on the edge she is on, legs dangling (window tops only).
     func sit() {
-        guard let p = platform, !p.isGround, !moving else { return }
+        guard let p = platform, !p.isGround, !moving, !hanging else { return }
         sitting = true
         stage.play("sit")
         put(NSPoint(x: pos.x, y: p.y))
@@ -408,6 +464,29 @@ final class Roamer {
     }
 
     // MARK: on her own
+
+    private func makeRoom(on side: CGFloat) {
+        let now = CACurrentMediaTime()
+        guard now - lastStepAside > 45, !moving, gravity, !sitting, !hanging, edge == nil,
+              !stage.interacting, !stage.savesEnergy, mayStepAside?() == true, let p = platform else { return }
+        let destination = p.clamp(pos.x - side * stage.spriteSize * 0.43, margin: 12)
+        guard side * (pos.x - destination) > stage.spriteSize * 0.24 else { return }
+        lastStepAside = now
+        let offset = pos.x - p.x0
+        let dx = destination - pos.x
+        var elapsed: CGFloat = 0
+        stage.play("walk")
+        stage.face(right: dx > 0)
+        run({ [weak self] dt in
+            guard let self, let ledge = self.platform, !self.stage.interacting, NSEvent.pressedMouseButtons == 0,
+                  !self.stage.savesEnergy, self.mayStepAside?() == true else { return true }
+            elapsed += dt
+            let t = min(1, elapsed / 0.62)
+            let x = ledge.x0 + offset + dx * t * t * (3 - 2 * t)
+            self.put(NSPoint(x: ledge.clamp(x), y: ledge.y))
+            return t >= 1
+        }, then: { [weak self] in self?.onSettle?() })
+    }
 
     /// Something to do by herself. Returns a word for what she did, or nil.
     @discardableResult
@@ -469,77 +548,107 @@ final class Roamer {
     // MARK: riding a window
 
     private func startRiding() {
-        rideTimer?.invalidate()
-        rideFrame = nil
+        stopRiding()
         guard let id = platform?.window, id != 0 else { return }
         rideFrame = Desk.frame(of: id)
-        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.ride() }
+        stillSince = CACurrentMediaTime()
+        checkedLedge = stillSince
+        watchLedge(fast: false)
+    }
+
+    private func stopRiding() {
+        rideTimer?.invalidate()
+        rideTimer = nil
+        rideFrame = nil
+    }
+
+    private func watchLedge(fast: Bool) {
+        let interval = stage.savesEnergy ? 0.8 : fast ? 1.0 / 30 : 0.25
+        guard rideTimer?.timeInterval != interval else { return }
+        rideTimer?.invalidate()
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] timer in
+            guard let self, self.rideTimer === timer else { timer.invalidate(); return }
+            self.ride()
+        }
+        t.tolerance = interval * 0.1
         RunLoop.main.add(t, forMode: .common)
         rideTimer = t
+    }
+
+    private func loseLedge() {
+        stop()
+        platform = nil
+        // Keep her window still when changing from a hand/seat anchor to feet.
+        if hanging || sitting {
+            stage.play("fall")
+            sync()
+        }
+        standUp()
+        if gravity { fall() } else { onSettle?() }
+    }
+
+    private func climbBack() {
+        hanging = false
+        let hands = stage.support()
+        stage.play("jump", restart: true)
+        let distance = hands - stage.support()
+        put(NSPoint(x: pos.x, y: pos.y - distance))
+        var elapsed: CGFloat = 0
+        run({ [weak self] dt in
+            guard let self, let ledge = self.platform else { return true }
+            elapsed += dt
+            let t = min(1, elapsed / 0.38)
+            let lift = t * t * (3 - 2 * t)
+            self.put(NSPoint(x: self.pos.x, y: ledge.y - distance * (1 - lift)))
+            return t >= 1
+        }, then: { [weak self] in
+            self?.stage.bounce(strength: 0.4)
+            self?.onSettle?()
+        })
     }
 
     /// The window under her moved, closed or was minimized.
     private func ride() {
-        guard let p = platform, let id = p.window else { rideTimer?.invalidate(); return }
-        guard let f = Desk.frame(of: id) else {
-            rideTimer?.invalidate()
-            stop()
-            fall()
-            return
-        }
+        guard let p = platform, let id = p.window else { stopRiding(); return }
+        guard window.isVisible, window.occlusionState.contains(.visible) else { watchLedge(fast: false); return }
+        guard let f = Desk.frame(of: id) else { loseLedge(); return }
         guard let old = rideFrame else { rideFrame = f; return }
         let dx = f.minX - old.minX, dy = f.maxY - old.maxY
         let resized = abs(f.width - old.width) > 0.5
+        let now = CACurrentMediaTime()
         rideFrame = f
         guard dx != 0 || dy != 0 || resized else {
-            if hanging, Date().timeIntervalSince(stillSince) > 0.8 {
-                // It stopped: climb back up.
-                hanging = false
-                stage.play("jump", restart: true) { [weak self] in self?.onSettle?() }
-                put(pos)
+            let still = now - stillSince
+            watchLedge(fast: still < 0.48 && checkedLedge < stillSince)
+            // Recheck visibility once after dragging and occasionally at rest,
+            // never enumerate all the other windows on every motion frame.
+            if still > 0.48, checkedLedge < stillSince || now - checkedLedge > (stage.savesEnergy ? 12 : 4) {
+                checkedLedge = now
+                guard let visible = platforms().first(where: { $0.window == id && $0.contains(pos.x, slack: 4) }) else {
+                    loseLedge()
+                    return
+                }
+                platform = visible
             }
+            if hanging, !moving, still > 0.8 { climbBack() }
             return
         }
-        stillSince = Date()
-        var q = p
-        q.y = f.maxY
-        q.x0 += dx
-        q.x1 += dx
-        if resized { q.x0 = f.minX + 16; q.x1 = f.maxX - 16 }
-        platform = q
-        guard q.contains(pos.x, slack: 4) else {
-            stop()
-            fall()
+        stillSince = now
+        guard let next = p.following(old, to: f, rider: pos.x),
+              NSScreen.screens.contains(where: { $0.visibleFrame.contains(NSPoint(x: next.x, y: next.ledge.y)) }) else {
+            loseLedge()
             return
         }
+        platform = next.ledge
         // Dragged about: she holds on to the edge.
-        if !moving, hypot(dx, dy) > 14, !hanging {
+        if !moving, hypot(dx, dy) > 14, !hanging, !stage.savesEnergy, !stage.interacting {
             hanging = true
             sitting = false
             stage.play("hang")
         }
-        put(NSPoint(x: pos.x + dx, y: q.y))
+        put(NSPoint(x: next.x, y: next.ledge.y))
         onMove?()
-        // Follow closely while the window keeps moving.
-        if rideTimer?.timeInterval ?? 1 > 0.1 {
-            rideTimer?.invalidate()
-            let t = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.ride() }
-            RunLoop.main.add(t, forMode: .common)
-            rideTimer = t
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.slowRide() }
-        }
-    }
-
-    private func slowRide() {
-        guard platform?.window != nil else { return }
-        if Date().timeIntervalSince(stillSince) < 1.2 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.slowRide() }
-            return
-        }
-        rideTimer?.invalidate()
-        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.ride() }
-        RunLoop.main.add(t, forMode: .common)
-        rideTimer = t
+        watchLedge(fast: true)
     }
 
     /// Dropped by you: land on whatever is under her. Let go against the top
@@ -611,7 +720,7 @@ final class Roamer {
     /// Not cut off by the side of the screen (where she stays put without gravity).
     private func keepOnScreen() {
         guard let vf = (window.screen ?? screen)?.visibleFrame else { return }
-        let m = stage.spriteSize * 0.3
+        let m = stage.spriteSize * 0.42
         let x = min(max(pos.x, vf.minX + m), vf.maxX - m)
         if x != pos.x { put(NSPoint(x: x, y: pos.y)) }
     }

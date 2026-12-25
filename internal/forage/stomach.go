@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,26 +20,34 @@ const (
 
 // Bite is one path that was eaten.
 type Bite struct {
-	Orig   string `json:"orig"`
-	Stored string `json:"stored"`
-	Bytes  int64  `json:"bytes"`
-	Gone   bool   `json:"gone,omitempty"` // digested or put back
+	Orig       string      `json:"orig"`
+	Stored     string      `json:"stored"`
+	Bytes      int64       `json:"bytes"`
+	Print      Fingerprint `json:"fingerprint"`
+	RestoredTo string      `json:"restored_to,omitempty"`
+	PendingTo  string      `json:"pending_to,omitempty"`
+	Gone       bool        `json:"gone,omitempty"` // digested or put back
 }
 
 // Entry is one candidate that was eaten.
 type Entry struct {
-	ID          string    `json:"id"`
-	CandidateID string    `json:"candidate_id"`
-	Title       string    `json:"title"`
-	Reason      string    `json:"reason"`
-	Tier        Tier      `json:"tier"`
-	Kind        string    `json:"kind"`
-	EatenAt     time.Time `json:"eaten_at"`
-	DigestAt    time.Time `json:"digest_at"`
-	Bytes       int64     `json:"bytes"`
-	Bites       []Bite    `json:"bites"`
-	State       string    `json:"state"`
-	Note        string    `json:"note,omitempty"`
+	BatchID      string    `json:"batch_id,omitempty"`
+	DigestPaused bool      `json:"digest_paused"`
+	Pending      string    `json:"pending,omitempty"`
+	KeepPath     string    `json:"keep_path,omitempty"`
+	ContentHash  string    `json:"content_hash,omitempty"`
+	ID           string    `json:"id"`
+	CandidateID  string    `json:"candidate_id"`
+	Title        string    `json:"title"`
+	Reason       string    `json:"reason"`
+	Tier         Tier      `json:"tier"`
+	Kind         string    `json:"kind"`
+	EatenAt      time.Time `json:"eaten_at"`
+	DigestAt     time.Time `json:"digest_at"`
+	Bytes        int64     `json:"bytes"`
+	Bites        []Bite    `json:"bites"`
+	State        string    `json:"state"`
+	Note         string    `json:"note,omitempty"`
 }
 
 // Ledger is the stomach's record, ~/.dustkeeper-pet/stomach/ledger.json.
@@ -54,7 +61,35 @@ func loadLedger(env *Env) (*Ledger, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return &l, nil
 	}
-	return &l, err
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for i := range l.Entries {
+		e := &l.Entries[i]
+		if e.ID == "" || e.ID == "." || e.ID == ".." || filepath.Base(e.ID) != e.ID || seen[e.ID] || len(e.Bites) == 0 {
+			return nil, errors.New("账本条目不完整，暂停操作")
+		}
+		seen[e.ID] = true
+		if e.State == StateInStomach && e.Pending == "" {
+			// Apply the confirmation rule to older ledgers too. Never
+			// unpause entries left by an interrupted or disputed move.
+			if !env.stagedCache(e) {
+				e.DigestPaused = true
+			}
+			for _, b := range e.Bites {
+				if !b.Gone && b.Print.Tree == "" {
+					// The old format cannot prove what moved. Retain it until
+					// the owner explicitly restores or digests this entry.
+					e.DigestPaused = true
+					e.Note = "旧版记录缺少文件指纹，已暂停自动消化"
+					e.finish(StateSpat)
+					break
+				}
+			}
+		}
+	}
+	return &l, nil
 }
 
 func saveLedger(env *Env, l *Ledger) error { return writeJSON(env.ledgerPath(), l) }
@@ -75,378 +110,18 @@ type Skip struct {
 
 // EatResult says what happened.
 type EatResult struct {
+	BatchID  string  `json:"batch_id,omitempty"`
 	Eaten    []Entry `json:"eaten"`
 	Skipped  []Skip  `json:"skipped"`
 	Bytes    int64   `json:"bytes"`
 	Fullness int     `json:"fullness"`
 }
 
-// Eat moves the chosen candidates of the last scan into the stomach. With
-// snacks=true it eats every snack and nothing else. Nothing is deleted here.
-func Eat(env *Env, ids []string, snacks bool) (*EatResult, error) {
-	unlock, err := env.lock()
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
-	menu, err := LoadMenu(env)
-	if err != nil {
-		return nil, err
-	}
-	now := env.Now()
-	if now.Sub(menu.ScannedAt) > MenuMaxAge {
-		return nil, errors.New("菜单是一天前的了，先重新找一次食物（scan）")
-	}
-	if menu.Home != env.Home {
-		return nil, errors.New("菜单不是这个用户目录的")
-	}
-	want := map[string]bool{}
-	for _, id := range ids {
-		want[id] = true
-	}
-	var chosen []Candidate
-	for _, c := range menu.Candidates {
-		if (snacks && c.Tier == TierSnack) || want[c.ID] {
-			chosen = append(chosen, c)
-			delete(want, c.ID)
-		}
-	}
-	res := &EatResult{}
-	for id := range want {
-		res.Skipped = append(res.Skipped, Skip{ID: id, Why: "菜单里没有这一项（可能已经吃过了）"})
-	}
-	ledger, err := loadLedger(env)
-	if err != nil {
-		return nil, err
-	}
-	eatenIDs := map[string]bool{}
-	for _, c := range chosen {
-		entry, skips := eatOne(env, c, now, menu.ScannedAt)
-		res.Skipped = append(res.Skipped, skips...)
-		if entry == nil {
-			continue
-		}
-		ledger.Entries = append(ledger.Entries, *entry)
-		if err := saveLedger(env, ledger); err != nil {
-			return res, fmt.Errorf("记账失败（东西已在胃里：%s）: %w", filepath.Join(env.stomachDir(), entry.ID), err)
-		}
-		res.Eaten = append(res.Eaten, *entry)
-		res.Bytes += entry.Bytes
-		eatenIDs[c.ID] = true
-		appendLog(env, "eat", map[string]any{"entry": entry.ID, "title": entry.Title, "bytes": entry.Bytes, "paths": len(entry.Bites)})
-	}
-	st, _ := loadState(env)
-	if len(res.Eaten) > 0 {
-		st.feed(now, res.Bytes, len(res.Eaten))
-		_ = saveState(env, st)
-		var left []Candidate
-		for _, c := range menu.Candidates {
-			if !eatenIDs[c.ID] {
-				left = append(left, c)
-			}
-		}
-		menu.Candidates = left
-		_ = writeJSON(env.menuPath(), menu)
-	}
-	res.Fullness = int(st.fullnessAt(now) + 0.5)
-	return res, nil
-}
-
-func eatOne(env *Env, c Candidate, now, scannedAt time.Time) (*Entry, []Skip) {
-	var skips []Skip
-	prints := map[string]Fingerprint{}
-	for _, fp := range c.Prints {
-		prints[fp.Path] = fp
-	}
-	digest := now.Add(time.Duration(env.Config.MealDigestDays) * 24 * time.Hour)
-	if c.Tier == TierSnack {
-		digest = now.Add(time.Duration(env.Config.SnackDigestHours) * time.Hour)
-	}
-	e := &Entry{ID: newID(), CandidateID: c.ID, Title: c.Title, Reason: c.Reason, Tier: c.Tier, Kind: c.Kind,
-		EatenAt: now, DigestAt: digest, State: StateInStomach}
-	dir := filepath.Join(env.stomachDir(), e.ID)
-	for i, p := range c.Paths {
-		if why := checkStillFood(env, p, prints[p], c, now, scannedAt); why != "" {
-			skips = append(skips, Skip{ID: c.ID, Title: c.Title, Path: p, Why: why})
-			continue
-		}
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			skips = append(skips, Skip{ID: c.ID, Title: c.Title, Path: p, Why: "胃打不开: " + err.Error()})
-			break
-		}
-		m := measure(p, time.Now().Add(5*time.Second), nil)
-		dst := filepath.Join(dir, fmt.Sprintf("%03d-%s", i, filepath.Base(p)))
-		if err := os.Rename(p, dst); err != nil {
-			why := "挪不动: " + err.Error()
-			if errors.Is(err, os.ErrPermission) {
-				why = "没有权限挪动它"
-			} else if strings.Contains(err.Error(), "cross-device") {
-				why = "不在同一块磁盘上，没法放进胃里"
-			}
-			skips = append(skips, Skip{ID: c.ID, Title: c.Title, Path: p, Why: why})
-			continue
-		}
-		bytes := m.Bytes
-		if !m.Complete && len(c.Paths) == 1 && c.Bytes > bytes {
-			bytes = c.Bytes
-		}
-		e.Bites = append(e.Bites, Bite{Orig: p, Stored: dst, Bytes: bytes})
-		e.Bytes += bytes
-	}
-	if len(e.Bites) == 0 {
-		os.Remove(dir)
-		return nil, skips
-	}
-	if e.Bytes == 0 {
-		e.Bytes = c.Bytes
-	}
-	if len(e.Bites) < len(c.Paths) {
-		e.Note = fmt.Sprintf("只吃了 %d/%d 个", len(e.Bites), len(c.Paths))
-	}
-	return e, skips
-}
-
-// checkStillFood re-checks, right before eating, that p is still what the
-// scan saw. It returns why not, or "".
-func checkStillFood(env *Env, p string, fp Fingerprint, c Candidate, now, scannedAt time.Time) string {
-	if !env.insideHome(p) || env.isProtected(p) {
-		return "在受保护的位置"
-	}
-	if strings.HasPrefix(p, env.DataDir+string(filepath.Separator)) || p == env.DataDir {
-		return "是鲸鱼娘自己的东西"
-	}
-	cur, err := os.Lstat(p)
-	if err != nil {
-		return "已经不在了"
-	}
-	if cur.Mode()&os.ModeSymlink != 0 {
-		return "是一个链接"
-	}
-	if fp.Path == "" {
-		return "扫描时没有记下它的样子"
-	}
-	if cur.IsDir() != fp.IsDir || !cur.ModTime().Equal(fp.ModTime) || (!cur.IsDir() && cur.Size() != fp.Size) {
-		return "扫描之后被改动过，重新找一次再吃"
-	}
-	m := measure(p, time.Now().Add(10*time.Second), nil)
-	if m.Newest.After(scannedAt) {
-		return "扫描之后里面有新改动，重新找一次再吃"
-	}
-	if c.Tier == TierSnack && now.Sub(m.Newest) < activeWindow {
-		return "正在被使用"
-	}
-	return ""
-}
-
-// Spit puts an entry back where it came from. Nothing is overwritten.
-func Spit(env *Env, entryID string) (*Entry, []Skip, error) {
-	unlock, err := env.lock()
-	if err != nil {
-		return nil, nil, err
-	}
-	defer unlock()
-	l, err := loadLedger(env)
-	if err != nil {
-		return nil, nil, err
-	}
-	for i := range l.Entries {
-		e := &l.Entries[i]
-		if e.ID != entryID {
-			continue
-		}
-		if e.State != StateInStomach {
-			return nil, nil, fmt.Errorf("这一项已经%s，吐不出来了", map[string]string{StateDigested: "消化掉", StateSpat: "吐出来过"}[e.State])
-		}
-		var skips []Skip
-		left := 0
-		for j := range e.Bites {
-			b := &e.Bites[j]
-			if b.Gone {
-				continue
-			}
-			if _, err := os.Lstat(b.Orig); err == nil {
-				skips = append(skips, Skip{ID: e.ID, Title: e.Title, Path: b.Orig, Why: "原来的位置已经有同名的东西，不覆盖"})
-				left++
-				continue
-			}
-			if err := os.MkdirAll(filepath.Dir(b.Orig), 0o755); err != nil {
-				skips = append(skips, Skip{ID: e.ID, Title: e.Title, Path: b.Orig, Why: err.Error()})
-				left++
-				continue
-			}
-			if err := os.Rename(b.Stored, b.Orig); err != nil {
-				skips = append(skips, Skip{ID: e.ID, Title: e.Title, Path: b.Orig, Why: err.Error()})
-				left++
-				continue
-			}
-			b.Gone = true
-		}
-		if left == 0 {
-			e.State = StateSpat
-			os.Remove(filepath.Join(env.stomachDir(), e.ID))
-		}
-		if err := saveLedger(env, l); err != nil {
-			return e, skips, err
-		}
-		appendLog(env, "spit", map[string]any{"entry": e.ID, "title": e.Title, "left": left})
-		return e, skips, nil
-	}
-	return nil, nil, errors.New("胃里没有这一项")
-}
-
-// DigestResult says what was deleted for good.
-type DigestResult struct {
-	Digested []Entry `json:"digested"`
-	Bytes    int64   `json:"bytes"`
-	Errors   []Skip  `json:"errors"`
-}
-
-// Digest deletes, for good, entries whose time has come. With ids it digests
-// exactly those entries now, whatever their time.
-func Digest(env *Env, ids []string) (*DigestResult, error) {
-	unlock, err := env.lock()
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
-	l, err := loadLedger(env)
-	if err != nil {
-		return nil, err
-	}
-	want := map[string]bool{}
-	for _, id := range ids {
-		want[id] = true
-	}
-	now := env.Now()
-	res := &DigestResult{}
-	stomach := env.stomachDir() + string(filepath.Separator)
-	for i := range l.Entries {
-		e := &l.Entries[i]
-		if e.State != StateInStomach {
-			continue
-		}
-		if len(ids) > 0 && !want[e.ID] || len(ids) == 0 && now.Before(e.DigestAt) {
-			continue
-		}
-		ok := true
-		for j := range e.Bites {
-			b := &e.Bites[j]
-			if b.Gone {
-				continue
-			}
-			if !strings.HasPrefix(b.Stored, stomach) {
-				res.Errors = append(res.Errors, Skip{ID: e.ID, Title: e.Title, Path: b.Stored, Why: "不在胃里，拒绝删除"})
-				ok = false
-				continue
-			}
-			if err := removeAllForce(b.Stored); err != nil {
-				res.Errors = append(res.Errors, Skip{ID: e.ID, Title: e.Title, Path: b.Stored, Why: err.Error()})
-				ok = false
-				continue
-			}
-			b.Gone = true
-		}
-		if ok {
-			e.State = StateDigested
-			os.Remove(filepath.Join(env.stomachDir(), e.ID))
-			res.Digested = append(res.Digested, *e)
-			res.Bytes += e.Bytes
-			appendLog(env, "digest", map[string]any{"entry": e.ID, "title": e.Title, "bytes": e.Bytes})
-		}
-	}
-	if err := saveLedger(env, l); err != nil {
-		return res, err
-	}
-	return res, nil
-}
-
-// removeAllForce is os.RemoveAll that also handles read-only folders (Go's
-// module cache, some npm packages).
-func removeAllForce(p string) error {
-	if err := os.RemoveAll(p); err == nil {
-		return nil
-	}
-	_ = filepath.WalkDir(p, func(q string, d fs.DirEntry, err error) error {
-		if err == nil && d.IsDir() {
-			_ = os.Chmod(q, 0o700)
-		}
-		return nil
-	})
-	return os.RemoveAll(p)
-}
-
-// InStomach lists what is waiting to be digested.
-func InStomach(env *Env) ([]Entry, error) {
-	l, err := loadLedger(env)
-	if err != nil {
-		return nil, err
-	}
-	var out []Entry
-	for _, e := range l.Entries {
-		if e.State == StateInStomach {
-			out = append(out, e)
-		}
-	}
-	return out, nil
-}
-
 // Standard folders that are never eaten whole, even when fed by hand.
 var neverFeedWhole = []string{"Desktop", "Downloads", "Documents", "Movies", "Music", "Pictures", "Library", "Applications", "Public", "WorkBuddy", "IdeaProjects"}
 
-// Feed eats paths the user handed over directly (dragged onto the pet).
-// They go into the stomach like a confirmed meal and can be spat out.
-func Feed(env *Env, paths []string) (*EatResult, error) {
-	unlock, err := env.lock()
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
-	now := env.Now()
-	ledger, err := loadLedger(env)
-	if err != nil {
-		return nil, err
-	}
-	res := &EatResult{}
-	for _, raw := range paths {
-		p, err := filepath.Abs(raw)
-		if err != nil {
-			res.Skipped = append(res.Skipped, Skip{Title: raw, Path: raw, Why: err.Error()})
-			continue
-		}
-		p = filepath.Clean(p)
-		title := filepath.Base(p)
-		if why := feedable(env, p); why != "" {
-			res.Skipped = append(res.Skipped, Skip{Title: title, Path: p, Why: why})
-			continue
-		}
-		m := measure(p, time.Now().Add(15*time.Second), nil)
-		fp, _ := fingerprint(p)
-		c := Candidate{ID: "fed", Tier: TierMeal, Kind: "fed", Title: title, Reason: "你亲手喂的",
-			Paths: []string{p}, Bytes: m.Bytes, Exact: m.Complete, Newest: m.Newest, Prints: []Fingerprint{fp}}
-		entry, skips := eatOne(env, c, now, now.Add(time.Hour))
-		res.Skipped = append(res.Skipped, skips...)
-		if entry == nil {
-			continue
-		}
-		ledger.Entries = append(ledger.Entries, *entry)
-		if err := saveLedger(env, ledger); err != nil {
-			return res, fmt.Errorf("记账失败（东西已在胃里：%s）: %w", filepath.Join(env.stomachDir(), entry.ID), err)
-		}
-		res.Eaten = append(res.Eaten, *entry)
-		res.Bytes += entry.Bytes
-		appendLog(env, "feed", map[string]any{"entry": entry.ID, "title": entry.Title, "bytes": entry.Bytes})
-	}
-	st, _ := loadState(env)
-	if len(res.Eaten) > 0 {
-		st.feed(now, res.Bytes, len(res.Eaten))
-		_ = saveState(env, st)
-	}
-	res.Fullness = int(st.fullnessAt(now) + 0.5)
-	return res, nil
-}
-
 func feedable(env *Env, p string) string {
-	if !env.insideHome(p) {
+	if !env.stageablePath(p) || !plainPath(p, false) || strings.EqualFold(filepath.Base(p), ".git") {
 		return "只吃你用户目录里的东西"
 	}
 	if p == env.DataDir || strings.HasPrefix(p, env.DataDir+string(filepath.Separator)) {
@@ -456,7 +131,7 @@ func feedable(env *Env, p string) string {
 		return "这里受保护，不能吃"
 	}
 	for _, n := range neverFeedWhole {
-		if p == env.rel(n) {
+		if pathKey(p) == pathKey(env.rel(n)) {
 			return "整个「" + n + "」文件夹太大一口了，挑里面的东西喂我吧"
 		}
 	}
@@ -472,4 +147,319 @@ func feedable(env *Env, p string) string {
 		return "找不到它"
 	}
 	return ""
+}
+
+// Eat resolves only the IDs in this scan, never a previous selection with
+// the same paths. All checks run under the same lock as the move.
+func Eat(env *Env, ids []string, snacks bool) (*EatResult, error) {
+	unlock, err := env.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	menu, err := LoadMenu(env)
+	if err != nil {
+		return nil, err
+	}
+	if !menu.fresh(env) {
+		return nil, errors.New("菜单已过期或保留时间有变化，请重新找一次食物")
+	}
+	if snacks && len(ids) > 0 {
+		return nil, errors.New("自动吃零食和指定编号需要分开操作")
+	}
+	if snacks && !env.Config.AutoSnacks {
+		return nil, errors.New("自动吃零食已关闭")
+	}
+	want := map[string]bool{}
+	for _, id := range ids {
+		want[id] = true
+	}
+	var chosen []Candidate
+	for _, c := range menu.Candidates {
+		if c.Kind == kindFrames {
+			continue
+		}
+		if snacks && c.Tier == TierSnack || want[c.ID] {
+			chosen = append(chosen, c)
+			delete(want, c.ID)
+		}
+	}
+	var skips []Skip
+	for id := range want {
+		skips = append(skips, Skip{ID: id, Why: "菜单已更新，请重新选择"})
+	}
+	return serve(env, menu, chosen, skips)
+}
+
+// Feed receives files directly from a drag or CLI invocation. No old menu
+// selection can authorize this explicit action.
+func Feed(env *Env, paths []string) (*EatResult, error) {
+	unlock, err := env.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	var chosen []Candidate
+	var skips []Skip
+	for _, raw := range paths {
+		p, err := filepath.Abs(raw)
+		p = env.homePath(p)
+		if err != nil || raw == "" {
+			skips = append(skips, Skip{Title: raw, Path: raw, Why: "无法确定文件路径"})
+			continue
+		}
+		title := filepath.Base(p)
+		if why := feedable(env, p); why != "" {
+			skips = append(skips, Skip{Title: title, Path: p, Why: why})
+			continue
+		}
+		m := measure(p, time.Now().Add(15*time.Second), nil)
+		chosen = append(chosen, Candidate{ID: "fed", Tier: TierMeal, Kind: "fed", Title: title, Reason: "你亲手喂的",
+			Paths: []string{p}, Bytes: m.Bytes, Exact: m.Complete, Newest: m.Newest, Prints: []Fingerprint{m.Print}})
+	}
+	return serve(env, nil, chosen, skips)
+}
+
+func serve(env *Env, menu *Menu, chosen []Candidate, skips []Skip) (*EatResult, error) {
+	ledger, err := reconcile(env)
+	if err != nil {
+		return nil, err
+	}
+	env.choices.rememberRestores(ledger)
+	st, err := loadState(env)
+	if err != nil {
+		return nil, err
+	}
+	used := map[string]bool{}
+	for _, e := range ledger.Entries {
+		used[e.CandidateID] = true
+	}
+	now := env.Now()
+	batch := newID()
+	res := &EatResult{Eaten: []Entry{}, Skipped: append([]Skip{}, skips...)}
+	for _, c := range chosen {
+		if menu != nil && used[c.ID] {
+			res.Skipped = append(res.Skipped, Skip{ID: c.ID, Title: c.Title, Why: "这一项已经吃过了"})
+			continue
+		}
+		e, skipped, err := eatOne(env, ledger, c, now, batch)
+		res.Skipped = append(res.Skipped, skipped...)
+		if err != nil {
+			return res, err
+		}
+		if e == nil {
+			continue
+		}
+		res.BatchID = batch
+		res.Eaten = append(res.Eaten, *e)
+		res.Bytes += e.Bytes
+		used[c.ID] = true
+		event := "eat"
+		if menu == nil {
+			event = "feed"
+		}
+		appendLog(env, event, map[string]any{"entry": e.ID, "batch": batch, "title": e.Title, "bytes": e.Bytes})
+	}
+	if len(res.Eaten) > 0 {
+		st.feed(now, res.Bytes, len(res.Eaten))
+		if err := saveState(env, st); err != nil {
+			return res, err
+		}
+		if menu != nil {
+			left := menu.Candidates[:0]
+			for _, c := range menu.Candidates {
+				if !used[c.ID] {
+					left = append(left, c)
+				}
+			}
+			menu.Candidates = left
+			if err := writeJSON(env.menuPath(), menu); err != nil {
+				return res, err
+			}
+		}
+	}
+	res.Fullness = int(st.fullnessAt(now) + 0.5)
+	return res, nil
+}
+
+func eatOne(env *Env, l *Ledger, c Candidate, now time.Time, batch string) (*Entry, []Skip, error) {
+	var skips []Skip
+	skip := func(p, why string) { skips = append(skips, Skip{ID: c.ID, Title: c.Title, Path: p, Why: why}) }
+	if !c.Exact || len(c.Paths) == 0 || len(c.Paths) != len(c.Prints) {
+		skip("", "未能完整盘点")
+		return nil, skips, nil
+	}
+	if c.Kind == KindDeps {
+		if why := env.projectRisk(c, now); why != "" {
+			skip(c.Paths[0], why)
+			return nil, skips, nil
+		}
+	}
+	digest := now.Add(time.Duration(env.Config.MealDigestDays) * 24 * time.Hour)
+	if c.Tier == TierSnack {
+		digest = now.Add(time.Duration(env.Config.SnackDigestHours) * time.Hour)
+	}
+	e := Entry{ID: newID(), BatchID: batch, CandidateID: c.ID, Title: c.Title, Reason: c.Reason, Tier: c.Tier, Kind: c.Kind,
+		EatenAt: now, DigestAt: digest, State: StateInStomach, Pending: "eat", DigestPaused: true, KeepPath: c.KeepPath, ContentHash: c.ContentHash}
+	dir := filepath.Join(env.stomachDir(), e.ID)
+	for i, p := range c.Paths {
+		m, why := env.checkStillFood(p, c.Prints[i], c, now)
+		if why != "" {
+			skip(p, why)
+			continue
+		}
+		dest := filepath.Join(dir, fmt.Sprintf("%03d-%s", i, filepath.Base(p)))
+		e.Bites = append(e.Bites, Bite{Orig: p, Stored: dest, Bytes: m.Bytes, Print: m.Print})
+		e.Bytes += m.Bytes
+	}
+	if len(e.Bites) == 0 {
+		return nil, skips, nil
+	}
+	// Commit all intents before any source name can disappear.
+	l.Entries = append(l.Entries, e)
+	if err := saveLedger(env, l); err != nil {
+		return nil, skips, err
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return nil, skips, err
+	}
+	moved := e.Bites[:0]
+	e.Bytes = 0
+	for _, b := range e.Bites {
+		if c.Kind == KindDuplicate {
+			if why := env.duplicateRisk(c, b.Orig); why != "" {
+				skip(b.Orig, why)
+				continue
+			}
+		}
+		root, ok := env.stageRoot(b.Orig)
+		if !ok {
+			skip(b.Orig, "位置受保护或不再支持暂存")
+			continue
+		}
+		err := moveExclusive(root, b.Orig, env.stomachDir(), b.Stored, b.Print)
+		if err != nil {
+			// A failed directory sync can occur after a successful rename.
+			// Keep the durable intent for reconciliation in that case.
+			if _, statErr := os.Lstat(b.Stored); !errors.Is(statErr, os.ErrNotExist) {
+				return nil, skips, err
+			}
+			skip(b.Orig, "挪不动: "+err.Error())
+			continue
+		}
+		stored, err := fingerprint(b.Stored)
+		if err != nil || !b.Print.sameObject(stored) {
+			return nil, skips, errors.New("暂存文件身份有变化，已保留记录供核对")
+		}
+		// A rename can change only the root ctime. Keep the original tree
+		// signature and use the new ctime to detect later modifications.
+		b.Print.ChangeNS = stored.ChangeNS
+		moved = append(moved, b)
+		e.Bytes += b.Bytes
+	}
+	e.Bites = moved
+	e.Pending = ""
+	e.DigestPaused = !env.stagedCache(&e)
+	if c.Kind == kindFrames {
+		e.Note = "保留参考视频 · " + filepath.Base(c.KeepPath)
+	}
+	if len(moved) < len(c.Paths) {
+		e.Note = fmt.Sprintf("只吃了 %d/%d 个", len(moved), len(c.Paths))
+	}
+	if len(moved) == 0 {
+		l.Entries = l.Entries[:len(l.Entries)-1]
+		_ = os.Remove(dir)
+	} else {
+		l.Entries[len(l.Entries)-1] = e
+	}
+	if err := saveLedger(env, l); err != nil {
+		return nil, skips, err
+	}
+	if len(moved) == 0 {
+		return nil, skips, nil
+	}
+	return &e, skips, nil
+}
+
+func (env *Env) checkStillFood(p string, fp Fingerprint, c Candidate, now time.Time) (Measure, string) {
+	if c.Kind == kindFrames {
+		return env.checkFrameMove(p, fp, c)
+	}
+	if !env.stageablePath(p) || env.isProtected(p) || !plainPath(p, false) || p != fp.Path || fp.Tree == "" {
+		return Measure{}, "位置已变化或受保护"
+	}
+	if choice := env.choices.Paths[p]; choice.LastID == c.ID {
+		return Measure{}, "已经选择保留"
+	}
+	m := env.measurePath(p, time.Now().Add(15*time.Second), nil)
+	if !m.Complete || !fp.matches(m.Print) {
+		return m, "盘点不完整或文件已经变化，请重新扫描"
+	}
+	if m.Unsafe != "" {
+		return m, m.Unsafe
+	}
+	if c.Kind != "fed" {
+		hide, demote := env.choices.decision(m.Print, c.Tier)
+		if hide || demote && c.Tier != TierMaybe {
+			return m, "之前已恢复或保留，请重新扫描"
+		}
+	}
+	if c.Kind == kindDiskCache {
+		if releaseExpired(c.ID, env.Now()) {
+			return m, "盘点结果已过期，请重新盘点"
+		}
+		return m, env.cacheRisk(p, m, now, time.Now().Add(15*time.Second))
+	}
+	if why := env.repoRisk(m); why != "" {
+		return m, why
+	}
+	if c.Tier == TierSnack {
+		if c.Kind != KindCache || !m.Print.IsDir || !env.autoCache(p) || m.Links || len(m.Repos) > 0 || m.HasUserState || m.UnknownContent || env.inCheckout(p) {
+			return m, "无法确认内容可以重新生成"
+		}
+		if now.Sub(m.Newest) < activeWindow {
+			return m, "最近有写入"
+		}
+		if why := env.activityRisk(p, m.Print.IsDir, activeWindow); why != "" {
+			return m, why
+		}
+	}
+	return m, ""
+}
+
+func (env *Env) projectRisk(c Candidate, now time.Time) string {
+	proj := filepath.Dir(c.Paths[0])
+	if !env.insideHome(proj) || env.isProtected(proj) || !plainPath(proj, false) {
+		return "项目位置有变化或受保护"
+	}
+	for _, p := range c.Paths {
+		if filepath.Dir(p) != proj || !plainPath(p, false) || !depDir(proj, p, filepath.Base(p)) {
+			return "无法确认依赖可以重新生成"
+		}
+	}
+	m := measure(proj, time.Now().Add(15*time.Second), func(_ string, d os.DirEntry) bool { return d.Name() == ".git" })
+	if !m.Complete || now.Sub(m.Newest) < idleProject*24*time.Hour {
+		return "项目最近有改动或无法确认活跃状态"
+	}
+	return env.activityRisk(proj, true, idleProject*24*time.Hour)
+}
+
+// InStomach reconciles interrupted operations before showing recoverable files.
+func InStomach(env *Env) ([]Entry, error) {
+	unlock, err := env.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	l, err := reconcile(env)
+	if err != nil {
+		return nil, err
+	}
+	out := []Entry{}
+	for _, e := range l.Entries {
+		if e.State == StateInStomach {
+			out = append(out, e)
+		}
+	}
+	return out, nil
 }

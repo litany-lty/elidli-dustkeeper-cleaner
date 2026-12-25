@@ -21,11 +21,18 @@ final class Voice {
     private var lastBlip = Date.distantPast
 
     var volume: Float = 0.5
+    var visible = false
 
     // MARK: playing
 
+    func hush() {
+        stopWork?.cancel()
+        if attached { player.stop() }
+        engine.stop()
+    }
+
     private func play(_ buf: AVAudioPCMBuffer) {
-        guard SFX.on, !broken else { return }
+        guard visible, SFX.on, !broken, !Ears.shared.listening else { return }
         if !attached {
             engine.attach(player)
             engine.connect(player, to: engine.mainMixerNode, format: format)
@@ -84,6 +91,7 @@ final class Voice {
 
     /// Named one-off sounds. Unknown names are ignored.
     func sound(_ name: String) {
+        guard visible, SFX.on, !Ears.shared.listening, !Mouth.micInUse else { return }
         if let b = cache[name] { play(b); return }
         let b: AVAudioPCMBuffer?
         switch name {

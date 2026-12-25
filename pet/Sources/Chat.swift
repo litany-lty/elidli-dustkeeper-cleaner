@@ -105,7 +105,8 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
     }
 }
 
-/// "可以吃这些吗？" — she asks before eating what the AI brain picked.
+/// "可以吃这些吗？" — she asks before eating what the AI brain picked. Also
+/// her calendar reminders (other buttons, and without taking the keyboard).
 final class ConfirmPanel: NSObject {
     final class Window: NSPanel {
         override var canBecomeKey: Bool { true }
@@ -118,6 +119,8 @@ final class ConfirmPanel: NSObject {
     private let no = NSButton(title: "先别吃", target: nil, action: nil)
     private var answer: ((Bool) -> Void)?
     private var timeout: DispatchWorkItem?
+    /// The last answer came from a button (not from waiting too long or being put away).
+    private(set) var tapped = false
 
     override init() {
         panel = Window(contentRect: NSRect(x: 0, y: 0, width: 280, height: 140),
@@ -153,26 +156,42 @@ final class ConfirmPanel: NSObject {
 
     var isVisible: Bool { panel.isVisible }
 
+    /// `no: nil` shows one button. `focus: false` leaves the keyboard where it is
+    /// (a reminder must not take your typing).
     func ask(title t: String, message: String, beside pet: NSRect, screen: NSScreen?, seconds: TimeInterval = 115,
+             yes yesTitle: String = "好呀，吃吧", no noTitle: String? = "先别吃", focus: Bool = true,
              answer: @escaping (Bool) -> Void) {
-        self.answer?(false)
+        let before = self.answer
+        self.answer = nil
+        tapped = false
+        before?(false)
         self.answer = answer
         title.stringValue = t
         body.stringValue = message
+        yes.title = yesTitle
+        no.title = noTitle ?? ""
+        no.isHidden = noTitle == nil
         let w: CGFloat = 280
+        title.lineBreakMode = .byTruncatingTail
+        let titleH: CGFloat = 18
         let bodySize = body.sizeThatFits(NSSize(width: w - 28, height: 400))
-        let h = 14 + 18 + 6 + bodySize.height + 12 + 28 + 12
-        title.frame = NSRect(x: 14, y: h - 14 - 18, width: w - 28, height: 18)
-        body.frame = NSRect(x: 14, y: h - 14 - 18 - 6 - bodySize.height, width: w - 28, height: bodySize.height)
-        no.frame = NSRect(x: w - 14 - 100 - 8 - 80, y: 12, width: 80, height: 28)
-        yes.frame = NSRect(x: w - 14 - 100, y: 12, width: 100, height: 28)
+        let h = 14 + titleH + 6 + bodySize.height + 12 + 28 + 12
+        title.frame = NSRect(x: 14, y: h - 14 - titleH, width: w - 28, height: titleH)
+        body.frame = NSRect(x: 14, y: h - 14 - titleH - 6 - bodySize.height, width: w - 28, height: bodySize.height)
+        let yw = max(100, yes.intrinsicContentSize.width + 16), nw = max(80, no.intrinsicContentSize.width + 16)
+        yes.frame = NSRect(x: w - 14 - yw, y: 12, width: yw, height: 28)
+        no.frame = NSRect(x: w - 14 - yw - 8 - nw, y: 12, width: nw, height: 28)
         var x = pet.minX - w - 6
         if let vf = screen?.visibleFrame, x < vf.minX + 4 { x = pet.maxX + 6 }
         var y = pet.maxY - h
         if let vf = screen?.visibleFrame { y = min(max(vf.minY + 4, y), vf.maxY - h) }
         panel.setFrame(NSRect(x: x, y: y, width: w, height: h), display: true)
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
+        if focus {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+        } else {
+            panel.orderFrontRegardless()
+        }
         timeout?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.finish(false) }
         timeout = work
@@ -182,10 +201,10 @@ final class ConfirmPanel: NSObject {
     func dismiss() { finish(false) }
 
     /// Debug channel: answer as if a button was clicked.
-    func respond(_ ok: Bool) { finish(ok) }
+    func respond(_ ok: Bool) { tapped = true; finish(ok) }
 
-    @objc private func tapYes() { finish(true) }
-    @objc private func tapNo() { finish(false) }
+    @objc private func tapYes() { tapped = true; finish(true) }
+    @objc private func tapNo() { tapped = true; finish(false) }
 
     private func finish(_ ok: Bool) {
         timeout?.cancel()
@@ -202,29 +221,29 @@ final class ConfirmPanel: NSObject {
 final class BrainSettings: ObservableObject {
     @Published var status = ""
     @Published var keyHint = ""
+    @Published var needsAccess = false
     @Published var piPath = ""
     @Published var spent = ""
     @Published var budget: Double = BrainConfig.dailyBudget
     @Published var proactive = BrainConfig.proactive
     @Published var autonomy = BrainConfig.autonomy
     @Published var liveliness = BrainConfig.liveliness
+    var onConnect: (() -> Void)?
     var onSave: ((String) -> Void)?
     var onRemove: (() -> Void)?
     var onTry: (() -> Void)?
 
     func refresh(brain: Brain) {
         switch brain.status {
-        case .off: status = BrainConfig.hasKey ? "没在运行" : "还没接上（需要 DeepSeek API key）"
+        case .off: status = "还没接上（需要 DeepSeek API key）"
+        case .locked: status = "需要授权才能读取钥匙串里的 DeepSeek key"
         case .starting: status = "正在启动……"
         case .ready: status = "已接上，正在用 DeepSeek（deepseek-flash）"
         case .busy: status = "正在想……"
         case .failed(let e): status = "出问题了：\(e)"
         }
-        if let k = BrainConfig.loadKey() {
-            keyHint = "已保存在钥匙串：\(k.prefix(5))…\(k.suffix(4))"
-        } else {
-            keyHint = ""
-        }
+        needsAccess = brain.status == .locked
+        keyHint = brain.keyHint
         piPath = BrainConfig.findPi()?.path ?? ""
         spent = String(format: "今天花了 $%.4f（约 ¥%.2f），上限 $%.2f", BrainConfig.spentToday, BrainConfig.spentToday * 7.2, BrainConfig.dailyBudget)
     }
@@ -242,6 +261,9 @@ struct BrainSettingsView: View {
             HStack(spacing: 6) {
                 Circle().fill(s.status.hasPrefix("已接上") ? Color.green : Color.orange).frame(width: 8, height: 8)
                 Text(s.status).font(.system(size: 12, weight: .medium))
+                if s.needsAccess {
+                    Button("重新连接") { s.onConnect?() }
+                }
             }
             if s.piPath.isEmpty {
                 Text("没找到 pi。她的大脑是 Pi（@earendil-works/pi-coding-agent），先用 npm 装上它。")

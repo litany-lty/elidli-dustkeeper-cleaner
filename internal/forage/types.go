@@ -3,7 +3,7 @@
 // deletes for real once that has passed ("消化"). Anything in the stomach can
 // be put back ("吐出来").
 //
-// It uses the standard library only (no cgo, no database), so it builds for
+// It uses no cgo or database, so it builds for
 // darwin/arm64 from any machine.
 package forage
 
@@ -54,34 +54,44 @@ const (
 // Fingerprint is what a path looked like when it was found. Eating refuses a
 // path whose fingerprint changed since the scan.
 type Fingerprint struct {
-	Path    string    `json:"path"`
-	ModTime time.Time `json:"mtime"`
-	Size    int64     `json:"size"`
-	IsDir   bool      `json:"is_dir"`
+	ChangeNS int64     `json:"change_ns"`
+	Path     string    `json:"path"`
+	ModTime  time.Time `json:"mtime"`
+	Size     int64     `json:"size"`
+	IsDir    bool      `json:"is_dir"`
+	Device   uint64    `json:"device"`
+	Inode    uint64    `json:"inode"`
+	Tree     string    `json:"tree"`
 }
 
 // Candidate is one piece of food: one or more paths found by one rule.
 type Candidate struct {
-	ID       string        `json:"id"`
-	Tier     Tier          `json:"tier"`
-	Kind     string        `json:"kind"`
-	Title    string        `json:"title"`
-	Reason   string        `json:"reason"`
-	Paths    []string      `json:"paths"`
-	Bytes    int64         `json:"bytes"`
-	Exact    bool          `json:"size_exact"`
-	Newest   time.Time     `json:"newest_mtime"`
-	Prints   []Fingerprint `json:"fingerprints"`
-	Selected bool          `json:"selected"` // default tick state in the menu
+	ID          string        `json:"id"`
+	Tier        Tier          `json:"tier"`
+	Kind        string        `json:"kind"`
+	Title       string        `json:"title"`
+	Reason      string        `json:"reason"`
+	Paths       []string      `json:"paths"`
+	Bytes       int64         `json:"bytes"`
+	Exact       bool          `json:"size_exact"`
+	Newest      time.Time     `json:"newest_mtime"`
+	Prints      []Fingerprint `json:"fingerprints"`
+	KeepPath    string        `json:"keep_path,omitempty"`
+	ContentHash string        `json:"content_hash,omitempty"`
+	Selected    bool          `json:"selected"` // default tick state in the menu
 }
 
 // Menu is the result of one scan.
 type Menu struct {
-	ScannedAt  time.Time   `json:"scanned_at"`
-	Home       string      `json:"home"`
-	DurationMs int64       `json:"duration_ms"`
-	Candidates []Candidate `json:"candidates"`
-	Notes      []string    `json:"notes,omitempty"`
+	SnapshotID       string      `json:"snapshot_id"`
+	SnackDigestHours int         `json:"snack_digest_hours"`
+	MealDigestDays   int         `json:"meal_digest_days"`
+	Space            *Space      `json:"space,omitempty"`
+	ScannedAt        time.Time   `json:"scanned_at"`
+	Home             string      `json:"home"`
+	DurationMs       int64       `json:"duration_ms"`
+	Candidates       []Candidate `json:"candidates"`
+	Notes            []string    `json:"notes,omitempty"`
 }
 
 // Totals sums a menu by tier.

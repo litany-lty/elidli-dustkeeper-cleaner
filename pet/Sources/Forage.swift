@@ -13,7 +13,7 @@ final class ForageCLI {
 
     func run<T: Decodable>(_ args: [String], as type: T.Type, done: @escaping (Result<T, Error>) -> Void) {
         queue.async {
-            let result: Result<T, Error> = self.runSync(args, as: type)
+            let result: Result<T, Error> = self.runSync(args, as: T.self)
             DispatchQueue.main.async { done(result) }
         }
     }
@@ -67,11 +67,31 @@ final class ForageCLI {
         run(["treat", "--kind", kind], as: TreatResult.self, done: done)
     }
 
-    func spit(id: String, _ done: @escaping (Result<SpitResult, Error>) -> Void) {
-        run(["spit", "--id", id], as: SpitResult.self, done: done)
+    func spit(_ entry: StomachEntry, batch: Bool, rename: Bool, _ done: @escaping (Result<SpitResult, Error>) -> Void) {
+        var args = ["spit", "--id", entry.id]
+        if batch, let id = entry.batch_id { args = ["spit", "--batch", id] }
+        if rename { args.append("--rename") }
+        run(args, as: SpitResult.self, done: done)
+    }
+
+    func ignore(ids: [String], always: Bool, _ done: @escaping (Result<IgnoredResult, Error>) -> Void) {
+        let args = ["ignore", "--ids", ids.joined(separator: ",")]
+        run(always ? args + ["--always"] : args, as: IgnoredResult.self, done: done)
+    }
+
+    func protectedPaths(_ done: @escaping (Result<ProtectedResult, Error>) -> Void) {
+        run(["protected"], as: ProtectedResult.self, done: done)
+    }
+
+    func unprotect(_ path: String, _ done: @escaping (Result<UnprotectedResult, Error>) -> Void) {
+        run(["unprotect", "--path", path], as: UnprotectedResult.self, done: done)
     }
 
     func digestNow(ids: [String], _ done: @escaping (Result<DigestResult, Error>) -> Void) {
+        guard !ids.isEmpty, ids.allSatisfy(ReviewItem.validID) else {
+            done(.failure(CLIError(error: "请重新选择需要删除的项目")))
+            return
+        }
         run(["digest", "--ids", ids.joined(separator: ",")], as: DigestResult.self, done: done)
     }
 }
@@ -82,18 +102,20 @@ enum PetConfig {
         URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".dustkeeper-pet/config.json")
     }
 
-    static func read() -> [String: Any] {
-        guard let d = try? Data(contentsOf: url),
-              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return [:] }
-        return o
+    static func set(_ key: String, _ value: Any) throws {
+        var config: [String: Any] = [:]
+        do {
+            let data = try Data(contentsOf: url)
+            guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw CLIError(error: "请检查 config.json 的内容")
+            }
+            config = object
+        } catch CocoaError.fileReadNoSuchFile {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        config[key] = value
+        let data = try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys])
+        try data.write(to: url, options: .atomic)
     }
 
-    static func set(_ key: String, _ value: Any) {
-        var o = read()
-        o[key] = value
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let d = try? JSONSerialization.data(withJSONObject: o, options: [.prettyPrinted, .sortedKeys]) {
-            try? d.write(to: url, options: .atomic)
-        }
-    }
 }

@@ -13,6 +13,7 @@ const fullnessDecayPerHour = 100.0 / 72.0
 
 // State is the pet's own memory, ~/.dustkeeper-pet/state.json.
 type State struct {
+	LastSnapshotID  string    `json:"last_snapshot_id,omitempty"`
 	Fullness        float64   `json:"fullness"` // as of UpdatedAt, 0..100
 	UpdatedAt       time.Time `json:"updated_at"`
 	LastMealAt      time.Time `json:"last_meal_at"`
@@ -166,6 +167,7 @@ type Status struct {
 	} `json:"menu"`
 	Stomach struct {
 		Count        int        `json:"count"`
+		Paused       int        `json:"paused"`
 		Bytes        int64      `json:"bytes"`
 		NextDigestAt *time.Time `json:"next_digest_at,omitempty"`
 	} `json:"stomach"`
@@ -174,6 +176,7 @@ type Status struct {
 		Total int64 `json:"total"`
 	} `json:"disk"`
 	AutoSnacks bool `json:"auto_snacks"`
+	AutoRelief bool `json:"auto_relief"`
 }
 
 func tptr(t time.Time) *time.Time {
@@ -201,11 +204,12 @@ func GetStatus(env *Env) Status {
 		s.TreatsToday = st.TreatsToday
 	}
 	s.AutoSnacks = env.Config.AutoSnacks
+	s.AutoRelief = env.Config.AutoRelief
 	s.Menu.Totals = map[Tier]Totals{TierSnack: {}, TierMeal: {}, TierMaybe: {}}
 	if m, err := LoadMenu(env); err == nil {
 		s.Menu.Exists = true
 		s.Menu.ScannedAt = tptr(m.ScannedAt)
-		s.Menu.Fresh = now.Sub(m.ScannedAt) <= MenuMaxAge
+		s.Menu.Fresh = m.fresh(env)
 		s.Menu.Totals = m.Totals()
 	}
 	if l, err := loadLedger(env); err == nil {
@@ -215,8 +219,11 @@ func GetStatus(env *Env) Status {
 				continue
 			}
 			s.Stomach.Count++
+			if e.DigestPaused {
+				s.Stomach.Paused++
+			}
 			s.Stomach.Bytes += e.Bytes
-			if next.IsZero() || e.DigestAt.Before(next) {
+			if !e.DigestPaused && (next.IsZero() || e.DigestAt.Before(next)) {
 				next = e.DigestAt
 			}
 		}

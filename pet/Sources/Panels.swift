@@ -368,11 +368,11 @@ struct StatusCardView: View {
             if let next = s?.stomach.next_digest_at {
                 row("clock", "下次消化", Fmt.when(next))
             }
-            row("internaldrive", "磁盘剩余", s.map { Fmt.bytes($0.disk.free) } ?? "—")
+            row("internaldrive", "磁盘剩余", model.diskFree.map { Fmt.bytes($0) } ?? "—")
             if let t = s?.last_meal_at { row("sparkles", "上一顿", Fmt.when(t)) }
             if (s?.total_eaten_bytes ?? 0) > 0 { row("chart.bar.fill", "一共吃掉", Fmt.bytes(s!.total_eaten_bytes)) }
             Divider()
-            Text("摸头 · 双击聊天 · 右键喂点心 · 拖文件喂我")
+            Text("摸头 · 双击说话 · 点三下打字 · 右键喂点心")
                 .font(.system(size: 10.5)).foregroundColor(.secondary)
         }
         .padding(14)

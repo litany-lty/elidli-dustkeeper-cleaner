@@ -25,6 +25,8 @@ __pycache__/
 pet/build/
 pet/bin/
 pet/.dev/
+# 语音识别运行库（sherpa-onnx，构建时下载）
+pet/vendor/
 # 二创过程文件：原始大图体积大（约 200 MB），调试截图与参考图不随仓库发布
 pet/art/raw/*.png
 pet/art/_to_delete/

@@ -13,152 +13,306 @@ struct TierDot: View {
     var body: some View { Circle().fill(color).frame(width: 8, height: 8) }
 }
 
+enum CleanerPane: String, CaseIterable {
+    case disk = "磁盘急救", menu = "候选文件", space = "空间分析", protected = "已保护"
+}
+
+extension String {
+    var compactPath: String { (self as NSString).abbreviatingWithTildeInPath }
+}
+
+func reveal(_ paths: [String]) {
+    NSWorkspace.shared.activateFileViewerSelecting(paths.map { URL(fileURLWithPath: $0) })
+}
+
 struct MenuView: View {
     @ObservedObject var model: AppModel
 
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                if let img = Bundle.main.image(forResource: "menubar") {
+                    Image(nsImage: img).resizable().interpolation(.high).frame(width: 36, height: 36)
+                }
+                Picker("查看", selection: Binding(get: { model.pane }, set: { pane in
+                    model.pane = pane
+                    if pane == .disk { model.inspectDisk() }
+                })) {
+                    ForEach(CleanerPane.allCases, id: \.self) { pane in Text(pane.rawValue).tag(pane) }
+                }
+                .labelsHidden().pickerStyle(.segmented).fixedSize()
+                Spacer()
+                if !model.canAct { ProgressView().controlSize(.small) }
+                if let date = model.pane == .disk ? model.disk.report?.scanned_at : model.menu?.scanned_at {
+                    Text(date.formatted(date: .omitted, time: .shortened) + " 扫描").font(.caption).foregroundStyle(.secondary)
+                }
+                Button {
+                    if model.pane == .disk { model.inspectDisk() } else { model.scan() }
+                } label: { Label("重新扫描", systemImage: "arrow.clockwise") }
+                    .disabled(!model.canAct)
+            }
+            .padding(.horizontal, 18).frame(height: 62)
+            Divider()
+            if model.pane != .disk, let issue = model.issue {
+                HStack {
+                    Label(issue, systemImage: "exclamationmark.triangle").lineLimit(2).help(issue)
+                    Spacer()
+                    Button { model.issue = nil } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain).accessibilityLabel("关闭提示")
+                }
+                .font(.callout).padding(12).background(Color.orange.opacity(0.12))
+            }
+            switch model.pane {
+            case .disk: DiskCleanupView(model: model)
+            case .menu: CandidateList(model: model)
+            case .space: SpaceView(report: model.menu?.space)
+            case .protected: ProtectedList(model: model)
+            }
+        }
+        .frame(minWidth: 740, idealWidth: 800, minHeight: 540, idealHeight: 600)
+    }
+}
+
+struct EmptyList: View {
+    let icon: String
+    let text: String
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: icon).font(.system(size: 32, weight: .light))
+            Text(text)
+        }
+        .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct CandidateList: View {
+    @ObservedObject var model: AppModel
     private let tiers = ["snack", "meal", "maybe"]
 
-    private func items(_ tier: String) -> [Candidate] {
-        model.candidates.filter { $0.tier == tier }.sorted { $0.bytes > $1.bytes }
-    }
-
-    private func sectionTitle(_ tier: String) -> String {
-        let list = items(tier)
-        let sum = list.reduce(Int64(0)) { $0 + $1.bytes }
-        switch tier {
-        case "snack": return "零食 · 会自动重新生成的缓存 · \(list.count) 样 \(Fmt.bytes(sum))"
-        case "meal": return "正餐 · 很可能没用了 · \(list.count) 样 \(Fmt.bytes(sum))"
-        default: return "看不准 · 你自己看清楚再点 · \(list.count) 样 \(Fmt.bytes(sum))"
-        }
-    }
-
-    private func allOn(_ tier: String) -> Bool { items(tier).allSatisfy { model.selected.contains($0.id) } }
-
-    private func toggleAll(_ tier: String) {
-        let ids = items(tier).map { $0.id }
-        if allOn(tier) { ids.forEach { model.selected.remove($0) } } else { ids.forEach { model.selected.insert($0) } }
+    private func toggleAll(_ ids: Set<String>) {
+        if ids.isSubset(of: model.selected) { model.selected.subtract(ids) }
+        else { model.selected.formUnion(ids) }
     }
 
     private func binding(_ id: String) -> Binding<Bool> {
-        Binding(get: { model.selected.contains(id) },
-                set: { on in if on { model.selected.insert(id) } else { model.selected.remove(id) } })
-    }
-
-    private var subtitle: String {
-        guard let m = model.menu else { return "还没有找过吃的" }
-        let total = model.candidates.reduce(Int64(0)) { $0 + $1.bytes }
-        return "\(Fmt.when(m.scanned_at))找的 · 共 \(model.candidates.count) 样，最多能腾出 \(Fmt.bytes(total))"
+        Binding(get: { model.selected.contains(id) }, set: { on in
+            if on { model.selected.insert(id) } else { model.selected.remove(id) }
+        })
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(alignment: .center, spacing: 12) {
-                if let img = Bundle.main.image(forResource: "menubar") {
-                    Image(nsImage: img).resizable().interpolation(.high).frame(width: 40, height: 40)
-                        .clipShape(Circle()).overlay(Circle().stroke(Color.white, lineWidth: 2)).shadow(radius: 1)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("鲸鱼娘的菜单").font(.system(size: 18, weight: .bold, design: .rounded))
-                    Text(subtitle).font(.caption).foregroundColor(.secondary)
-                }
-                Spacer()
-                if model.busy == .foraging {
-                    ProgressView().controlSize(.small)
-                    Text("正在找吃的…").foregroundColor(.secondary)
-                }
-                Button { model.scan() } label: { Label("重新找", systemImage: "magnifyingglass") }
-                    .disabled(model.busy != .none)
-            }
-            .padding(14)
-            Divider()
-            if model.candidates.isEmpty {
-                VStack(spacing: 8) {
-                    Spacer()
-                    Image(systemName: "sparkles").font(.system(size: 30)).foregroundColor(.secondary)
-                    Text(model.menu == nil ? "还没找过，点「重新找」" : "没找到能吃的。电脑挺干净的～")
-                        .foregroundColor(.secondary)
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity)
-            } else {
-                List {
-                    ForEach(tiers, id: \.self) { tier in
-                        if !items(tier).isEmpty {
-                            Section(header: HStack(spacing: 6) {
+        let groups = Dictionary(grouping: model.candidates, by: \.tier)
+        let notes = model.menu?.notes ?? []
+        if model.candidates.isEmpty && notes.isEmpty {
+            EmptyList(icon: "sparkles", text: model.menu == nil ? "扫描后会在这里列出候选文件" : "这次没有待清理的文件")
+        } else {
+            List {
+                ForEach(tiers, id: \.self) { tier in
+                    if let items = groups[tier] {
+                        let ids = Set(items.map(\.id))
+                        Section {
+                            ForEach(items.sorted { $0.bytes > $1.bytes }) { c in
+                                CandidateRow(c: c, isOn: binding(c.id), model: model)
+                            }
+                        } header: {
+                            HStack(spacing: 7) {
                                 TierDot(tier: tier)
-                                Text(sectionTitle(tier))
+                                Text(Fmt.tierName(tier))
+                                Text("\(items.count) 样 · \(Fmt.bytes(items.reduce(0) { $0 + $1.bytes }))")
+                                    .fontWeight(.regular)
                                 Spacer()
-                                Button(allOn(tier) ? "全不选" : "全选") { toggleAll(tier) }
-                                    .buttonStyle(.link).font(.caption)
-                            }) {
-                                ForEach(items(tier)) { c in
-                                    CandidateRow(c: c, isOn: binding(c.id))
+                                if tier != "maybe" {
+                                    Button(ids.isSubset(of: model.selected) ? "全不选" : "全选") { toggleAll(ids) }
+                                        .buttonStyle(.link)
                                 }
                             }
                         }
                     }
-                    if let notes = model.menu?.notes, !notes.isEmpty {
-                        Section(header: Text("这些没吃，原因")) {
-                            ForEach(notes, id: \.self) { n in
-                                Label(n, systemImage: "shield.lefthalf.filled").font(.caption).foregroundColor(.secondary)
-                            }
+                }
+                if !notes.isEmpty {
+                    Section("本次跳过") {
+                        ForEach(Array(notes.enumerated()), id: \.offset) { _, note in
+                            Label(note, systemImage: "shield.lefthalf.filled").font(.callout).foregroundStyle(.secondary)
                         }
                     }
                 }
             }
-            Divider()
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.selected.isEmpty ? "还没点菜：勾上想喂她的" : "点了 \(model.selected.count) 样 · \(Fmt.bytes(model.selectedBytes))").font(.system(size: 13, weight: .semibold))
-                    Text("先放进胃里：零食 1 天、其他 7 天后才真正删除，这期间都能吐出来。右键某一项可以在访达中查看。")
-                        .font(.caption).foregroundColor(.secondary)
-                }
-                Spacer()
-                Button { model.eatSelected() } label: { Label("点好了，开吃", systemImage: "fork.knife") }
-                    .keyboardShortcut(.defaultAction)
-                    .controlSize(.large)
-                    .disabled(model.selected.isEmpty || model.busy != .none)
-            }
-            .padding(14)
+            .disabled(!model.canAct)
         }
-        .frame(minWidth: 720, minHeight: 540)
+        Divider()
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(model.selected.isEmpty ? "共 \(model.candidates.count) 样" : "已选 \(model.selected.count) 样 · \(Fmt.bytes(model.selectedBytes))")
+                    .fontWeight(.semibold).monospacedDigit()
+                Text(model.retention).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if !model.selected.isEmpty {
+                Menu("保留") {
+                    Button("跳过这次") { model.ignore(ids: Array(model.selected)) }
+                    Button("始终保护这些路径") { model.ignore(ids: Array(model.selected), always: true) }
+                }
+                .fixedSize().disabled(!model.canAct)
+            } else if let last = model.newestEntry {
+                Button(model.undoLabel) { model.spit(last, batch: true) }.disabled(!model.canAct)
+            }
+            Button { model.eatSelected() } label: { Label("放进胃里", systemImage: "takeoutbag.and.cup.and.straw") }
+                .controlSize(.large).buttonStyle(.borderedProminent)
+                .disabled(model.selected.isEmpty || !model.canAct)
+        }
+        .padding(16)
     }
 }
 
-struct CandidateRow: View {
+private struct CandidateRow: View {
     let c: Candidate
     @Binding var isOn: Bool
-
-    private var pathLine: String {
-        let home = NSHomeDirectory()
-        var first = c.paths.first ?? ""
-        if first.hasPrefix(home) { first = "~" + String(first.dropFirst(home.count)) }
-        return c.paths.count > 1 ? "\(first) 等 \(c.paths.count) 个" : first
-    }
+    let model: AppModel
+    @State private var expanded = false
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Toggle("", isOn: $isOn).labelsHidden().toggleStyle(.checkbox).padding(.top, 6)
+        HStack(alignment: .top, spacing: 12) {
+            Toggle(c.title, isOn: $isOn).labelsHidden().toggleStyle(.checkbox).padding(.top, 7)
             Image(nsImage: NSWorkspace.shared.icon(forFile: c.paths.first ?? "/"))
-                .resizable().interpolation(.high).frame(width: 30, height: 30)
-                .opacity(isOn ? 1 : 0.55)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack {
-                    Text(c.title).fontWeight(.medium).lineLimit(1)
-                    Spacer()
-                    Text((c.size_exact ? "" : "≥") + Fmt.bytes(c.bytes)).monospacedDigit()
-                        .fontWeight(c.bytes > 500 << 20 ? .semibold : .regular)
-                        .foregroundColor(c.bytes > 500 << 20 ? .primary : .secondary)
+                .resizable().interpolation(.high).frame(width: 32, height: 32)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(c.title).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                Text(c.reason).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                ForEach(expanded ? c.paths : Array(c.paths.prefix(1)), id: \.self) { path in
+                    Button(path.compactPath) { reveal([path]) }.buttonStyle(.plain).foregroundStyle(.secondary)
+                        .font(.caption).lineLimit(1).truncationMode(.middle).help(path)
                 }
-                Text(c.reason).font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-                Text(pathLine).font(.caption2).foregroundColor(.secondary.opacity(0.8)).lineLimit(1).truncationMode(.middle)
+                if c.paths.count > 1 {
+                    Button(expanded ? "收起" : "查看全部 \(c.paths.count) 个路径") { expanded.toggle() }
+                        .font(.caption).buttonStyle(.link)
+                }
+                if let keep = c.keep_path {
+                    Button("保留原件　" + keep.compactPath) { reveal([keep]) }
+                        .font(.caption).buttonStyle(.link).lineLimit(1).truncationMode(.middle).help(keep)
+                }
+            }
+            Spacer()
+            Text((c.size_exact ? "" : "≥ ") + Fmt.bytes(c.bytes)).fontWeight(.medium).monospacedDigit().fixedSize()
+            Menu {
+                Button("在访达中显示") { reveal(c.paths) }
+                Divider()
+                Button("跳过这次") { model.ignore(ids: [c.id]) }
+                Button("始终保护") { model.ignore(ids: [c.id], always: true) }
+            } label: { Image(systemName: "ellipsis.circle") }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("更多操作")
+        }
+        .padding(.vertical, 6)
+        .contextMenu {
+            Button("在访达中显示") { reveal(c.paths) }
+            Button("跳过这次") { model.ignore(ids: [c.id]) }
+            Button("始终保护") { model.ignore(ids: [c.id], always: true) }
+        }
+    }
+}
+
+private struct ProtectedList: View {
+    @ObservedObject var model: AppModel
+    var body: some View {
+        if model.protectedPaths.isEmpty {
+            EmptyList(icon: "shield", text: "在候选文件中选择「始终保护」，以后扫描就会跳过它")
+        } else {
+            List(model.protectedPaths, id: \.self) { path in
+                HStack(spacing: 12) {
+                    Image(systemName: "shield.fill").foregroundStyle(.teal)
+                    Button(path.compactPath) { reveal([path]) }.buttonStyle(.plain)
+                        .lineLimit(1).truncationMode(.middle).help(path)
+                    Spacer()
+                    Button("解除保护") { model.unprotect(path) }.disabled(!model.canAct)
+                }.padding(.vertical, 7)
             }
         }
-        .padding(.vertical, 4)
-        .contextMenu {
-            Button("在访达中显示") {
-                NSWorkspace.shared.activateFileViewerSelecting(c.paths.map { URL(fileURLWithPath: $0) })
+    }
+}
+
+private struct SpaceView: View {
+    let report: SpaceReport?
+    @State private var group = "app"
+    @State private var growthFirst = false
+    private let scopes = ["app": "应用缓存", "project": "项目依赖与产物", "category": "文件类别"]
+    private let hues: [String: Color] = ["app": .teal, "project": .indigo, "category": .orange]
+
+    var body: some View {
+        if let report, !report.items.isEmpty {
+            let rows = report.items.filter { $0.group == group }.sorted {
+                if growthFirst && $0.delta_bytes != $1.delta_bytes { return $0.delta_bytes > $1.delta_bytes }
+                return $0.bytes > $1.bytes
             }
+            let peak = max(1, rows.map(\.bytes).max() ?? 1)
+            let approximate = report.items.contains { !$0.exact }
+            VStack(alignment: .leading, spacing: 15) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text("扫描范围内").foregroundStyle(.secondary)
+                    Text((approximate ? "≥ " : "") + Fmt.bytes(report.total_bytes))
+                        .font(.system(size: 26, weight: .semibold, design: .rounded)).monospacedDigit()
+                    Spacer()
+                    if let previous = report.previous_at {
+                        Text("对比 \(previous.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Toggle("按增长排序", isOn: $growthFirst).toggleStyle(.switch).controlSize(.small)
+                    }
+                }
+                HStack(spacing: 12) {
+                    ForEach(["app", "project", "category"], id: \.self) { key in
+                        let items = report.items.filter { $0.group == key }
+                        let total = items.reduce(Int64(0)) { $0 + $1.bytes }
+                        let selected = group == key
+                        let hue = hues[key] ?? .teal
+                        Button { group = key } label: {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 6) {
+                                    Circle().fill(hue).frame(width: 8, height: 8)
+                                    Text(scopes[key] ?? "").fontWeight(.medium)
+                                    Spacer()
+                                }
+                                Text((items.contains { !$0.exact } ? "≥ " : "") + Fmt.bytes(total))
+                                    .monospacedDigit().font(.title3.weight(.semibold))
+                            }
+                            .padding(12).background(selected ? hue.opacity(0.12) : Color.primary.opacity(0.035))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? hue : .clear, lineWidth: 1.3))
+                            .contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+            }.padding(20)
+            Divider()
+            if rows.isEmpty {
+                EmptyList(icon: "chart.bar", text: "本次扫描没有这类记录")
+            } else {
+                List(rows) { item in
+                    Button { reveal([item.path]) } label: {
+                        HStack(spacing: 16) {
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text(item.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                                    if item.anomaly { Image(systemName: "arrow.up.right.circle.fill").foregroundStyle(.orange) }
+                                }
+                                Text(item.path.compactPath).font(.caption).foregroundStyle(.secondary)
+                                    .lineLimit(1).truncationMode(.middle)
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                            GeometryReader { geo in
+                                Capsule().fill(Color.primary.opacity(0.06))
+                                Capsule().fill(hues[group] ?? .teal)
+                                    .frame(width: geo.size.width * CGFloat(item.bytes) / CGFloat(peak))
+                            }.frame(width: 160, height: 7)
+                            Text((item.exact ? "" : "≥ ") + Fmt.bytes(item.bytes)).fontWeight(.medium)
+                                .frame(width: 98, alignment: .trailing)
+                            if report.previous_at != nil {
+                                Text(item.delta_bytes == 0 ? "" : (item.delta_bytes > 0 ? "+" : "−") + Fmt.bytes(abs(item.delta_bytes)))
+                                    .foregroundColor(item.anomaly ? .orange : .secondary)
+                                    .frame(width: 92, alignment: .trailing)
+                            }
+                        }.monospacedDigit().padding(.vertical, 7).contentShape(Rectangle())
+                    }.buttonStyle(.plain).help("在访达中显示 " + item.path)
+                }
+            }
+        } else {
+            EmptyList(icon: "chart.bar", text: "重新扫描后查看空间分布")
         }
     }
 }
@@ -168,37 +322,56 @@ struct StomachView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("胃里").font(.title2).bold()
-                    Text("还没消化的都能吐出来，放回原来的位置").font(.caption).foregroundColor(.secondary)
+            HStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("暂存 " + Fmt.bytes(model.stomach.reduce(0) { $0 + $1.bytes })).font(.title2.bold())
+                    if let last = model.lastDigest {
+                        Text("上次删除 \(Fmt.bytes(last.bytes))" + Fmt.diskChange(last.free_change))
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        Text("暂存仍占用磁盘空间，消化前可以撤回").font(.callout).foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
-                Text(Fmt.bytes(model.stomach.reduce(Int64(0)) { $0 + $1.bytes })).foregroundColor(.secondary)
-            }
-            .padding(14)
+                if let last = model.newestEntry {
+                    Button { model.spit(last, batch: true) } label: { Label(model.undoLabel, systemImage: "arrow.uturn.backward") }
+                        .controlSize(.large).disabled(!model.canAct)
+                }
+            }.padding(18)
             Divider()
             if model.stomach.isEmpty {
-                VStack { Spacer(); Text("胃里空空的").foregroundColor(.secondary); Spacer() }.frame(maxWidth: .infinity)
+                EmptyList(icon: "takeoutbag.and.cup.and.straw", text: "胃里空空的")
             } else {
-                List(model.stomach) { e in
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(e.title).fontWeight(.medium).lineLimit(1)
-                            Text("\(Fmt.tierName(e.tier)) · \(Fmt.when(e.eaten_at))吃的 · \(Fmt.when(e.digest_at))消化")
-                                .font(.caption).foregroundColor(.secondary)
-                            if let n = e.note { Text(n).font(.caption2).foregroundColor(.orange) }
+                List(model.stomach) { entry in
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(entry.title).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                            if entry.digest_paused == true {
+                                Label("等待确认删除", systemImage: "pause.circle").foregroundStyle(.orange)
+                            } else {
+                                Text("预计 \(entry.digest_at.formatted(date: .abbreviated, time: .shortened)) 删除")
+                                    .font(.callout).foregroundStyle(.secondary)
+                            }
+                            if let note = entry.note { Text(note).font(.caption).foregroundStyle(.secondary) }
+                            ForEach((entry.bites ?? []).filter { $0.gone != true && $0.restored_to == nil }, id: \.stored) { bite in
+                                Text(bite.orig.compactPath).font(.caption).foregroundStyle(.secondary)
+                                    .lineLimit(1).truncationMode(.middle).help(bite.orig)
+                            }
                         }
                         Spacer()
-                        Text(Fmt.bytes(e.bytes)).monospacedDigit().foregroundColor(.secondary)
-                        Button("吐出来") { model.spit(e) }
-                        Button("现在消化") { model.digestNow(e) }
-                    }
-                    .padding(.vertical, 3)
-                }
+                        Text(Fmt.bytes(entry.bytes)).monospacedDigit().fixedSize()
+                        Button("放回原处") { model.spit(entry) }
+                        Menu {
+                            Button("重名时改名恢复") { model.spit(entry, rename: true) }
+                            Divider()
+                            Button("现在消化…", role: .destructive) { model.digestNow(entry) }
+                        } label: { Image(systemName: "ellipsis.circle") }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("更多操作")
+                    }.padding(.vertical, 7)
+                }.disabled(!model.canAct)
             }
         }
-        .frame(minWidth: 620, minHeight: 380)
+        .frame(minWidth: 660, idealWidth: 720, minHeight: 400, idealHeight: 490)
     }
 }
 
@@ -225,6 +398,14 @@ struct CreditsView: View {
                 }
                 HStack {
                     Link("vlln/whale-girl", destination: URL(string: "https://github.com/vlln/whale-girl")!)
+                }
+                HStack {
+                    Text("用到时才下载（Apache 2.0）：")
+                    Link("Qwen3-ASR", destination: URL(string: "https://github.com/QwenLM/Qwen3-ASR")!)
+                    Link("Kokoro", destination: URL(string: "https://huggingface.co/hexgrad/Kokoro-82M-v1.1-zh")!)
+                    Link("sherpa-onnx", destination: URL(string: "https://github.com/k2-fsa/sherpa-onnx")!)
+                    Text("· 天气：")
+                    Link("Open-Meteo.com（CC BY 4.0）", destination: URL(string: "https://open-meteo.com/")!)
                 }
             }
             .font(.caption)
