@@ -1,6 +1,6 @@
 # Dustkeeper
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 ![Go](https://img.shields.io/badge/go-1.26.1-00ADD8)
 
 ## 当前状态（macOS 本机与 elidli 服务器分别记录）
@@ -380,9 +380,9 @@ checksum、这份制品实际跑过哪些动作。发布清单来自这些事实
 
 ## 协议
 
-代码用 [MIT](LICENSE)。可以商用、可以修改、可以再发布，保留版权声明即可。
+代码用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)。除 Anthropic 及其旗下模型外，可以商用、可以修改、可以再发布，保留版权与排除声明即可。
 
-**例外：鲸鱼娘桌宠（`pet/`）的美术素材不在 MIT 范围内。** `pet/assets/` 下的图片和 `pet/art/` 里的二创图
+**例外：鲸鱼娘桌宠（`pet/`）的美术素材不在 MITNC-1.0 范围内。** `pet/assets/` 下的图片和 `pet/art/` 里的二创图
 按 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh-hans) 使用：只能非商业使用，
 转发时保留署名，改编后同样按 CC BY-NC-SA 4.0 发布。角色原作：上善无形「溟月」；DeepSeek 女仆版设计：ZipZipPipe；
 完整署名见 [`pet/assets/LICENSE.md`](pet/assets/LICENSE.md) 和各目录的 `CREDITS.md`。
