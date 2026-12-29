@@ -1,0 +1,45 @@
+import Foundation
+
+func checkGrowthSelection(){
+    var history=GrowthHistory()
+    let counter=GrowthCounter()
+    func append(_ t:Double,_ free:Int64,_ swap:Int64?,_ bytes:Int64?=nil,mount:String="local"){
+        let level=GrowthLevel(at:t,mount:mount,capacity:10_000,free:free,swap:swap)
+        var p=counter.finish(level,descriptorSample:false)
+        if let bytes{p.writes=bytes>0 ? [GrowthWrite(name:"Editor",bytes:bytes)]:[]}
+        history.append(p)
+    }
+    append(10,900,100)
+    let first=GrowthDigest(history,seconds:600)
+    check(first.interval(at:0)==nil && first.best==nil && first.worst==nil,"one reading is a baseline")
+    append(20,700,150,120_000)
+    append(30,450,170,250_000)
+    append(40,800,nil,0)
+    append(100,840,170)
+    append(200,100,30)
+    let all=GrowthDigest(history,seconds:600)
+    let p=all.periods
+    check(history.valid && all.breaks==1,"interrupted timeline remains readable")
+    check(all.worst?.id==p[2].id && all.best?.id==p[3].id,"largest comparable loss and gain")
+    check(all.changes.map(\.used)==[0,200,450,100,60,800],"relative disk usage")
+    check(all.changes.map(\.swap)==[0,50,70,nil,70,-70],"missing swap never becomes zero")
+    check(all.writerIntervals==2 && all.writers.first?.bytes==370_000,"ranked intervals apart from disk growth")
+    check(all.interval(at:-1)?.id==p[1].id && all.interval(at:1.1)?.id==p.last?.id,"clamp chart edges")
+    check(all.interval(at:0.35)?.id==p[4].id,"uneven intervals use elapsed time")
+    check(all.interval(at:0.65)?.gap==true && all.interval(at:.nan)==nil,"no snapping across a break")
+    let drop=all.focused(on:all.worst?.id)
+    check(drop?.net==250 && drop?.swapChange==20 && drop?.remaining==230,"selected interval excludes the starting bucket")
+    check(drop?.writers.first?.bytes==250_000 && drop?.writerIntervals==1,"writers follow selection")
+    let gain=all.focused(on:all.best?.id)
+    check(gain?.net == -350 && gain?.swapChange==nil && gain?.writerIntervals==0,"empty writer ranking and missing swap")
+    let gap=all.focused(on:p.last?.id)
+    check(all.net==800 && gap?.net==nil && gap?.swapChange==nil,"overview retains endpoints without fabricating gap measurements")
+    check(gap?.breaks==1 && gap?.writers.isEmpty==true && gap?.rows.isEmpty==true,"no attribution during interruption")
+    let trimmed=GrowthDigest(history,seconds:170)
+    check(trimmed.focused(on:p[2].id)==nil && trimmed.worst==nil && trimmed.writerIntervals==0,"expired selection cannot reuse the new baseline")
+    check(trimmed.focused(on:nil)==nil && trimmed.focused(on:UUID())==nil,"clear or stale selection")
+    append(210,400,nil,mount:"other")
+    let switched=GrowthDigest(history,seconds:600)
+    check(switched.net==nil && switched.focused(on:p[3].id)==nil,"different volumes cannot share observations")
+    print("Growth selection: time mapping, extrema, swap, writers, gaps and volume changes passed.")
+}
