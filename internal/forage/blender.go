@@ -91,7 +91,7 @@ func (env *Env) stageRoot(p string) (string, bool) {
 // Keep these out of automatic cleanup target lists; the user can still stage
 // them explicitly from the disk review page.
 func (r *DiskReport) inspectBlender(env *Env, deadline time.Time) {
-	if runtime.GOOS != "darwin" || !env.fromDisk {
+	if env.blenderCacheOverride == "" && (runtime.GOOS != "darwin" || !env.fromDisk) {
 		return
 	}
 	base, ok := env.blenderCacheBase(deadline)
@@ -119,9 +119,13 @@ func (r *DiskReport) inspectBlender(env *Env, deadline time.Time) {
 			continue
 		}
 		reason := "系统管理的渲染缓存。清理后 Blender 需要重新编译。"
-		if env.Now().Sub(m.Newest) < diskIdle {
+		if env.Now().Sub(m.lastChange()) < diskIdle {
 			reason = "最近 3 天有渲染活动，建议保留。"
 		}
-		r.Items = append(r.Items, DiskItem{Title: sub.title, Path: p, Bytes: m.Bytes, Exact: m.Complete, Reason: reason, Group: "render"})
+		held := env.blenderHold(m, env.Now())
+		if held != "" {
+			reason = held
+		}
+		r.Items = append(r.Items, DiskItem{Title: sub.title, Path: p, Bytes: m.Bytes, Exact: m.Complete, Reason: reason, ReviewOnly: held != "", Group: "render", inventory: &m.Print})
 	}
 }

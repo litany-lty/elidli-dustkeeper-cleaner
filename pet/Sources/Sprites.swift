@@ -24,6 +24,7 @@ struct SpriteManifest: Decodable {
         var air: Bool?
     }
     struct Meta: Decodable {
+        var revision: Int?
         var mouth: [Double]?
         var headTop: [Double]?
     }
@@ -62,7 +63,7 @@ final class SpriteLibrary {
         var poses = f.ch.states
         // In the four-cel Q set the files after "joy" are one name ahead
         // of their drawings. Keep the timing but use the art's own baseline.
-        if f.q, poses["listen"]?.sheet == "listen.png", poses["dizzy"]?.sheet == "dizzy.png" {
+        if f.q, (f.ch.meta?.revision ?? 1) < 2, poses["listen"]?.sheet == "listen.png", poses["dizzy"]?.sheet == "dizzy.png" {
             for (name, source) in ["shy": "scratch", "think": "shy", "listen": "think",
                                    "dizzy": "listen", "sulk": "dizzy"] {
                 if let art = f.ch.states[source], art.frames == 4, poses[name]?.frames == 4 {
@@ -152,12 +153,6 @@ func emojiImage(_ s: String, size: CGFloat) -> CGImage? {
     return img.cgImage(forProposedRect: &r, context: nil, hints: nil)
 }
 
-/// A view that never takes mouse events (decor above or below the character).
-final class PassThroughView: NSView {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    override var isOpaque: Bool { false }
-}
-
 /// Accumulate signed angle around her head in sprite units. A straight
 /// crossing, a pause or a change of direction cannot count as two turns.
 struct PointerOrbit {
@@ -185,6 +180,46 @@ struct PointerOrbit {
         guard abs(angle) >= 3.85 * .pi else { return false }
         start = now
         angle = 0
+        return true
+    }
+}
+
+/// A wave is three deliberate horizontal passes in a narrow band above her
+/// head. Work farther up the display, tiny jitters and circles do not count.
+struct PointerWave {
+    private var last = -Double.infinity
+    private var start = 0.0
+    private var height: CGFloat = 0
+    private var extreme: CGFloat = 0
+    private var sign: CGFloat = 0
+    private var passes = 0
+
+    mutating func sample(_ point: CGPoint, at now: TimeInterval) -> Bool {
+        guard abs(point.x) <= 1.05, (0.96...1.55).contains(point.y) else {
+            self = PointerWave()
+            return false
+        }
+        defer { last = now }
+        if now - last > 0.38 || now - start > 2.15 || abs(point.y - height) > 0.22 {
+            start = now
+            height = point.y
+            extreme = point.x
+            sign = 0
+            passes = 0
+            return false
+        }
+        let dx = point.x - extreme
+        if sign * dx > 0 {
+            extreme = point.x
+        } else if abs(dx) >= 0.48 {
+            sign = dx > 0 ? 1 : -1
+            extreme = point.x
+            passes += 1
+        }
+        guard passes >= 3, now - start >= 0.32 else { return false }
+        passes = 0
+        sign = 0
+        start = now
         return true
     }
 }
@@ -219,7 +254,9 @@ final class PetStage: NSView {
     var onMouseDown: ((NSEvent) -> Void)?
     var onMouseDragged: ((NSEvent) -> Void)?
     var onMouseUp: ((NSEvent) -> Void)?
-    var onRightClick: ((NSEvent) -> Void)?
+    var onRightClick: ((NSEvent?) -> Void)?
+    var onClearMargin: (() -> Void)?
+    var onChat: (() -> Void)?
     var onHover: ((Bool) -> Void)?
     var onBadgeClick: (() -> Void)?
     var onFileDrag: ((Bool) -> Void)?
@@ -230,9 +267,9 @@ final class PetStage: NSView {
     var onLinkDrag: ((Bool) -> Void)?
     /// Sprite only: the pose changed (her feet may now be at another height in the frame).
     var onPose: (() -> Void)?
-    /// The mouse entered or left the thought bubble.
-    var onThoughtHover: ((Bool) -> Void)?
-    private var overThought = false
+    private var overThought = false {
+        didSet { if oldValue != overThought { tintMealPrompt() } }
+    }
     private var hovering = false
     private var pressed = false
     var interacting: Bool { pressed || hovering || overThought || downOnThought }
@@ -271,6 +308,10 @@ final class PetStage: NSView {
         self.spriteSize = spriteSize
         rig = SpriteRig(size: spriteSize)
         super.init(frame: frame)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel("鲸鱼娘")
+        setAccessibilityHelp("按住 Option 点按可打字，双击可说话。右键打开菜单，拖住停一下再松手可固定位置。")
         wantsLayer = true
         layer?.masksToBounds = false
         let r = spriteRect
@@ -324,7 +365,14 @@ final class PetStage: NSView {
                                          "gulp": "eat", "jump": "celebrate", "fall": "drag", "land": "joy", "run": "walk",
                                          "wave": "welcome", "hum": "idle", "aah": "wait", "tickle": "joy", "tail": "error",
                                          "love": "joy", "peace": "joy", "proud": "joy", "cry": "disappointed", "eat2": "eat", "eat3": "eat",
-                                         "surprise": "error", "yawn": "wake", "hang": "drag", "swim": "drag"]
+                                         "surprise": "error", "yawn": "wake", "hang": "drag", "swim": "drag",
+                                         "cheer": "celebrate", "dance": "play", "spin": "play", "spout": "celebrate",
+                                         "sneeze": "error", "pillow": "sleep", "tea": "eat", "coffee": "eat",
+                                         "read": "working", "typing": "working", "gaming": "play", "music": "joy",
+                                         "talk": "welcome", "nod": "welcome", "pout": "disappointed", "curtsy": "welcome",
+                                         "write": "working", "lookaround": "think", "tailwag": "joy", "scratch": "think",
+                                         "clap": "celebrate", "lounge": "idle", "hug": "joy", "sigh": "disappointed",
+                                         "breathe": "idle", "carry": "walk", "peek": "wait"]
     /// The Q set's names for states the controller asks for by their old names.
     private static let qFallback = ["error": "dizzy", "disappointed": "hungry", "starving": "hungry", "welcome": "wave",
                                     "working": "sweep", "play": "dance", "wait": "listen", "melt": "headpat",
@@ -358,7 +406,7 @@ final class PetStage: NSView {
             }
             return lib.has("idle") ? "idle" : name
         }
-        return Self.spriteFallback[name] ?? name
+        return Self.spriteFallback[name] ?? "idle"
     }
 
     /// From the bottom of the window to the line she rests on (her feet,
@@ -370,9 +418,10 @@ final class PetStage: NSView {
     }
 
     /// Whether a state is drawn facing left (a side view) and so can be mirrored.
-    func facesSide(_ name: String) -> Bool { lib.states[resolve(name)]?.facing == "left" }
 
     // MARK: animation states
+
+    var waking: Bool { state == "wake" && onceDone != nil }
 
     /// Switch to a state. `then` runs when a "once" animation finishes.
     func play(_ name: String, restart: Bool = false, then: (() -> Void)? = nil) {
@@ -383,7 +432,7 @@ final class PetStage: NSView {
         let oldName = state
         let oldImage = images.indices.contains(index) ? images[index] : nil
         let oldY = window?.frame.minY
-        let mirrored = facingRight != reversedCel
+        let mirrored = facingRight
         state = name
         images = next
         index = 0
@@ -394,15 +443,22 @@ final class PetStage: NSView {
         departing?.removeFromSuperlayer()
         if lastWeather?.name != state { weatherLayer.sublayers = nil }
         motionLayer.removeAnimation(forKey: "settle")
+        motionLayer.removeAnimation(forKey: "swing")
+        motionLayer.removeAnimation(forKey: "stride")
+        imageLayer.removeAnimation(forKey: "push")
+        flipLayer.removeAnimation(forKey: "hide")
+        flipLayer.mask = nil
+        imageLayer.removeAnimation(forKey: "hop")
         imageLayer.removeAnimation(forKey: "posture")
         if lib.isQ {
+            flipLayer.position = CGPoint(x: spriteRect.midX, y: spriteRect.midY)
             let anchor = CGPoint(x: 0.48, y: (support() - Self.footPad) / spriteSize)
             for layer in [motionLayer, imageLayer, rig.surface] {
                 layer.anchorPoint = anchor
                 layer.position = CGPoint(x: anchor.x * spriteSize, y: anchor.y * spriteSize)
             }
             if spec?.facing != "left" { face(right: false) }
-            shadowLayer.opacity = spec?.air == true || spec?.seat != nil ? 0 : 1
+            shadowLayer.opacity = spec?.air == true || spec?.seat != nil || name == "peek" ? 0 : 1
             shadowLayer.position.y = support()
             onPose?()
         } else if name != "walk" && name != "drag" {
@@ -410,8 +466,8 @@ final class PetStage: NSView {
         }
         applyMotion()
         updateRig()
-        let settlingToSleep = state == "sleep" && !lowPower && !occluded && !reducedMotion
-        if name != oldName, let oldImage, !savesEnergy || settlingToSleep {
+        if let mealPrompt { showMealPrompt(mealPrompt) }
+        if name != oldName, let oldImage, !savesEnergy || sleepingMotion {
             let shift = (oldY ?? 0) - (window?.frame.minY ?? 0)
             transition(from: oldName, image: oldImage, mirrored: mirrored, shift: shift)
         }
@@ -421,14 +477,16 @@ final class PetStage: NSView {
     }
 
     private var spec: SpriteManifest.State? { lib.states[state] }
-    /// One kick in the Q strip was drawn with both the hair bow and fin on the other side.
-    private var reversedCel: Bool { lib.isQ && state == "sit" && index == 1 }
+    private var sleepingMotion: Bool {
+        state == "sleep" && !lowPower && !reducedMotion && !occluded
+    }
 
     private func scheduleNext() {
         frameTimer?.invalidate()
         frameTimer = nil
         guard !stopped, let s = spec, images.count > 1 || s.playback == "once" else { return }
-        if s.playback != "once", occluded || (quiet && ["idle", "hum", "sleep", "sit", "breathe"].contains(state)) { return }
+        if state == "sleep" && !sleepingMotion { return }
+        if s.playback != "once", occluded || (quiet && ["idle", "hum", "sit", "breathe"].contains(state)) { return }
         var interval = 1.0 / max(0.5, s.fps)
         if let ms = s.frameMs, index < ms.count { interval = ms[index] / 1000 }
         if s.playback == "blink" {
@@ -469,8 +527,6 @@ final class PetStage: NSView {
         index = frame
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let mirror = CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: spriteSize * (1 - 2 * imageLayer.anchorPoint.x), ty: 0)
-        imageLayer.setAffineTransform(reversedCel ? mirror : .identity)
         rig.draw(images[frame], state: state, frame: frame)
         CATransaction.commit()
     }
@@ -513,6 +569,18 @@ final class PetStage: NSView {
 
     private func startBreathing() {
         motionLayer.removeAnimation(forKey: "breath")
+        if sleepingMotion {
+            // A continuous cycle anchored at the hem, including a short rest
+            // after exhaling. Core Animation interpolates without a frame timer.
+            let breath = CAKeyframeAnimation(keyPath: "transform.scale.y")
+            breath.values = [1, 1.021, 1.019, 1, 1]
+            breath.keyTimes = [0, 0.37, 0.44, 0.88, 1]
+            breath.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: 4)
+            breath.duration = 5.2
+            breath.repeatCount = .infinity
+            motionLayer.add(breath, forKey: "breath")
+            return
+        }
         guard !savesEnergy, spec?.air != true, state != "hang" else { return }
         let b = CABasicAnimation(keyPath: "transform.scale.y")
         b.fromValue = 1.0
@@ -569,6 +637,53 @@ final class PetStage: NSView {
         }
     }
 
+    // The side artwork ends at the wrist, about 9% inside the sheet. Move the
+    // drawing to its support, leaving the panel and saved drag point fixed.
+    func alignWithEdge(_ edge: Roamer.Edge?) {
+        guard lib.isQ else { return }
+        var center = CGPoint(x: spriteRect.midX, y: spriteRect.midY)
+        if state == "peek", edge == .left || edge == .right {
+            face(right: edge == .left)
+            center.x += spriteSize * (edge == .left ? -0.092 : 0.092)
+        } else if state == "hang", edge == .top {
+            center.y += spriteRect.maxY - support()
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        flipLayer.position = center
+        CATransaction.commit()
+    }
+
+    /// Clip the outward shift at the panel's contact with the screen edge.
+    /// The same mask works after mirroring the left-facing art.
+    func retreatBehindEdge(_ amount: CGFloat) {
+        guard state == "peek" else { return }
+        let distance = min(0.70 * spriteSize, abs(amount) + 0.092 * spriteSize)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        flipLayer.removeAnimation(forKey: "hide")
+        flipLayer.position.x = spriteRect.midX + distance * (facingRight ? -1 : 1)
+        if abs(amount) > 0 {
+            let mask = flipLayer.mask ?? CALayer()
+            mask.backgroundColor = NSColor.black.cgColor
+            mask.frame = CGRect(x: 0, y: 0, width: spriteSize - distance, height: spriteSize)
+            if flipLayer.mask == nil { flipLayer.mask = mask }
+        } else { flipLayer.mask = nil }
+        CATransaction.commit()
+    }
+
+    func swing() {
+        guard state == "hang", !savesEnergy else { return }
+        // Her hands are the pivot of this pose.
+        gesture(motionLayer, "swing", "transform.rotation.z", [0, -0.073, 0.054, -0.028, 0.012, 0], 1.25)
+    }
+
+    func peekCloser() {
+        guard state == "peek", !savesEnergy else { return }
+        let inset = spriteSize * (facingRight ? -0.13 : 0.13)
+        gesture(flipLayer, "hide", "transform.translation.x", [0, inset, inset, 0], 1.45, times: [0, 0.16, 0.48, 1])
+    }
+
     /// Never interpolate the reflection itself: at its midpoint she would
     /// be a line one pixel wide. A small weight shift carries the turn.
     func face(right: Bool) {
@@ -611,6 +726,15 @@ final class PetStage: NSView {
         CATransaction.commit()
     }
 
+    /// A tiny weight shift on the foot anchor leads the first step. Keep
+    /// the screen-space path horizontal, including a mid-stride reversal.
+    func collectStride(goingRight: Bool) {
+        guard !savesEnergy else { return }
+        gesture(motionLayer, "stride", "transform.rotation.z",
+                [0, goingRight ? -0.049 : 0.049, 0], 0.21, times: [0, 0.34, 1])
+        gesture(imageLayer, "push", "transform.scale.y", [1,0.95,1],0.18)
+    }
+
     /// Squash and stretch, for landing and being patted.
     func bounce(strength: CGFloat = 1) {
         guard !reducedMotion, !occluded else { return }
@@ -623,7 +747,7 @@ final class PetStage: NSView {
     }
 
     func hop() {
-        guard !savesEnergy else { return }
+        guard !savesEnergy, state != "hang", state != "peek", state != "run", state != "walk" else { return }
         let height = spriteSize * 0.105
         gesture(imageLayer, "posture", "transform.scale.y", [1, 0.946, 1.034, 1, 0.958, 1.015, 1],
                 0.64, times: [0, 0.13, 0.26, 0.5, 0.73, 0.87, 1])
@@ -829,7 +953,8 @@ final class PetStage: NSView {
         if lib.isQ && state == "peek" { h = [0.7, 0.62] }
         var u = CGFloat(h.first ?? 0.46)
         if facingRight { u = 1 - u }
-        return NSPoint(x: r.minX + r.width * u, y: r.minY + r.height * CGFloat(h.last ?? 0.9) + poseLift)
+        return NSPoint(x: r.minX + r.width * u + flipLayer.position.x - r.midX,
+                       y: r.minY + r.height * CGFloat(h.last ?? 0.9) + poseLift + flipLayer.position.y - r.midY)
     }
 
     /// Lying and sitting poses put her head lower in the frame than standing ones.
@@ -837,7 +962,7 @@ final class PetStage: NSView {
         guard lib.isQ else { return 0 }
         switch state {
         case "hungry": return -spriteSize * 0.45
-        case "sleep": return -spriteSize * 0.11
+        case "sleep": return (lib.meta?.revision ?? 1) < 2 ? -spriteSize * 0.11 : 0
         case "tea", "read", "typing", "gaming", "wake": return -spriteSize * 0.14
         default: return 0
         }
@@ -949,9 +1074,96 @@ final class PetStage: NSView {
         }
     }
 
-    /// Little files flying into her mouth.
+    private var tastes:[CALayer] = []
+
+    private func morsel(_ dish:WhaleDish,side:CGFloat) -> CALayer? {
+        guard let image = dish.art else {return nil}
+        let layer = CALayer()
+        layer.contents = image
+        layer.contentsGravity = .resizeAspect
+        layer.minificationFilter = .trilinear
+        layer.bounds = CGRect(x:0,y:0,width:side,height:side)
+        layer.shadowColor = NSColor.black.cgColor
+        layer.shadowOpacity = 0.21
+        layer.shadowOffset = CGSize(width:0,height:-2)
+        layer.shadowRadius = 2
+        return layer
+    }
+
+    /// A held drag or a pending check only shows food beside her.
+    func previewDishes(_ dishes:[WhaleDish]) {
+        tastes.forEach{$0.removeFromSuperlayer()}
+        tastes.removeAll()
+        let s = min(58,max(30,spriteSize*0.34))
+        let direction:CGFloat = facingRight ? 1 : -1
+        for (i,dish) in dishes.prefix(3).enumerated() {
+            guard let layer=morsel(dish,side:s) else {continue}
+            let sign = i == 1 ? -direction:direction
+            let x = spriteRect.midX + sign*min(bounds.width/2-s*0.54,spriteSize*0.56)
+            let y = mouthPoint.y + (i == 2 ? -0.25:0.16)*spriteSize
+            layer.position = CGPoint(x:x,y:min(bounds.height-s/2,max(s/2,y)))
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                let drift = CABasicAnimation(keyPath:"transform.translation.y")
+                drift.fromValue = -2
+                drift.toValue = 3
+                drift.duration = 0.83+Double(i)*0.12
+                drift.timingFunction = CAMediaTimingFunction(name:.easeInEaseOut)
+                drift.autoreverses = true
+                drift.repeatCount = .infinity
+                layer.add(drift,forKey:"drift")
+            }
+            fxLayer.addSublayer(layer)
+            tastes.append(layer)
+        }
+    }
+
+    /// Only successful receipts reach the mouth, never skipped paths.
+    func serveDishes(_ dishes:[WhaleDish]) {
+        previewDishes([])
+        let end = mouthPoint
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let s = min(78,max(32,spriteSize*0.43))
+        let direction:CGFloat = facingRight ? 1 : -1
+        for (i,dish) in dishes.prefix(3).enumerated() {
+            guard let layer=morsel(dish,side:s) else {continue}
+            let sign:CGFloat = i == 1 ? -direction:direction
+            let start = CGPoint(x:spriteRect.midX + sign*min(bounds.width/2-s*0.53,spriteSize*0.55),
+                                y:max(s/2,end.y-spriteSize*0.11))
+            layer.position = start
+            layer.opacity = 0
+            let fade = CAKeyframeAnimation(keyPath:"opacity")
+            fade.values = [0,1,1,0]
+            fade.keyTimes = [0,0.09,0.88,1]
+            let g=CAAnimationGroup()
+            g.animations = [fade]
+            if !reduced {
+                let path=CGMutablePath()
+                path.move(to:start)
+                path.addQuadCurve(to:end,control:CGPoint(x:(start.x+end.x)/2,y:end.y+spriteSize*0.46))
+                let fly=CAKeyframeAnimation(keyPath:"position")
+                fly.path=path
+                fly.timingFunction=CAMediaTimingFunction(name:.easeIn)
+                let shrink=CAKeyframeAnimation(keyPath:"transform.scale")
+                shrink.values=[0.74,1.06,1,0.15]
+                shrink.keyTimes=[0,0.14,0.55,1]
+                let tilt=CABasicAnimation(keyPath:"transform.rotation.z")
+                tilt.fromValue = -sign*0.13
+                tilt.toValue = sign*0.32
+                g.animations=[fade,fly,shrink,tilt]
+            }
+            g.duration = reduced ? 0.7:1.11
+            let delay = Double(i)*(reduced ? 0.67:0.49)
+            g.beginTime = CACurrentMediaTime()+delay
+            g.fillMode = .backwards
+            layer.add(g,forKey:"taste")
+            addTemp(layer,life:g.duration+delay)
+        }
+    }
+
+    /// Decorative gestures. Real food is always served via serveDishes.
     func crumbs(_ count: Int = 6, symbols: [String]? = nil) {
-        let names = symbols ?? ["doc.fill", "doc.text.fill", "folder.fill", "photo.fill", "shippingbox.fill"]
+        let names = symbols ?? ["sparkle", "star.fill", "heart.fill"]
+        guard !names.isEmpty else {return}
         let colors = [NSColor(calibratedRed: 0.55, green: 0.7, blue: 0.95, alpha: 1), NSColor(calibratedRed: 0.98, green: 0.78, blue: 0.4, alpha: 1),
                       NSColor(calibratedRed: 0.62, green: 0.85, blue: 0.75, alpha: 1), NSColor(calibratedRed: 0.85, green: 0.7, blue: 0.95, alpha: 1)]
         let mouth = mouthPoint
@@ -1020,12 +1232,15 @@ final class PetStage: NSView {
         addTemp(t, life: 1.9)
     }
 
-    /// A little thought cloud next to her head with what she is thinking
-    /// about (🍚 she is hungry and wants rice); nil hides it.
+    /// An ordinary thought (including a rice emoji from the AI) has no action.
     private var thoughtEmoji: String?
+    private(set) var mealPrompt: MealPrompt?
+    private let mealText = CATextLayer()
 
     func thought(_ emoji: String?) {
-        if emoji == thoughtEmoji && (emoji == nil || badgeLayer != nil) { return }
+        if mealPrompt == nil && emoji == thoughtEmoji && (emoji == nil || badgeLayer != nil) { return }
+        mealPrompt = nil
+        overThought = false
         thoughtEmoji = emoji
         badgeLayer?.removeFromSuperlayer()
         badgeLayer = nil
@@ -1073,8 +1288,79 @@ final class PetStage: NSView {
         badgeRect = holder.frame.insetBy(dx: -4, dy: -4)
     }
 
-    /// Kept for older callers: a number shows as food on the menu.
-    func badge(_ count: Int?) { thought((count ?? 0) > 0 ? "🍚" : nil) }
+    /// The hit rectangle and the artwork stay put on hover. No second window
+    /// competes for mouse events, including while the sprite changes pose.
+    func showMealPrompt(_ prompt: MealPrompt) {
+        let r = spriteRect
+        let size = CGSize(width: 76, height: 30)
+        var safe = bounds.insetBy(dx: 4, dy: 4)
+        if let window, let screen = window.screen {
+            let visible = convert(window.convertFromScreen(screen.visibleFrame), from: nil)
+            let clipped = safe.intersection(visible.insetBy(dx: 3, dy: 3))
+            if clipped.width >= size.width && clipped.height >= size.height { safe = clipped }
+        }
+        let x = min(max(r.midX + r.width * 0.26 - size.width / 2, safe.minX), safe.maxX - size.width)
+        let y = lib.isQ && state == "hungry" ? r.minY + r.height * 0.65 : r.maxY
+        let frame = CGRect(origin: CGPoint(x: round(x), y: round(min(y, safe.maxY - size.height))), size: size)
+        if mealPrompt == prompt, let badgeLayer {
+            if !overThought && badgeLayer.frame != frame {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                badgeLayer.frame = frame
+                badgeRect = frame
+                CATransaction.commit()
+            }
+            return
+        }
+        thought(nil)
+        mealPrompt = prompt
+        let badge = CALayer()
+        badge.frame = frame
+        badge.cornerRadius = size.height / 2
+        badge.borderWidth = 1
+        badge.shadowColor = NSColor(calibratedRed: 0.08, green: 0.2, blue: 0.38, alpha: 1).cgColor
+        badge.shadowOpacity = 0.23
+        badge.shadowOffset = CGSize(width: 0, height: -1.5)
+        badge.shadowRadius = 3
+        for (x, y, side): (CGFloat, CGFloat, CGFloat) in [(19, -6, 5), (14, -10, 3)] {
+            let dot = CALayer()
+            dot.frame = CGRect(x: x, y: y, width: side, height: side)
+            dot.cornerRadius = side / 2
+            dot.backgroundColor = NSColor.white.cgColor
+            dot.borderWidth = 0.75
+            dot.borderColor = NSColor(calibratedRed: 0.48, green: 0.77, blue: 0.86, alpha: 1).cgColor
+            badge.addSublayer(dot)
+        }
+        let art = CALayer()
+        art.frame = CGRect(x: 5, y: 3, width: 24, height: 24)
+        art.contentsGravity = .resizeAspect
+        art.minificationFilter = .trilinear
+        art.contents = prompt.dish.art ?? symbolImage("fork.knife", size: 15, color: .systemTeal)
+        badge.addSublayer(art)
+        mealText.frame = CGRect(x: 30, y: 6, width: 40, height: 18)
+        mealText.string = prompt.title
+        mealText.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        mealText.fontSize = 12
+        mealText.alignmentMode = .center
+        mealText.contentsScale = 2
+        badge.addSublayer(mealText)
+        badgeRect = frame
+        badgeLayer = badge
+        tintMealPrompt()
+        fxLayer.addSublayer(badge)
+    }
+
+    private func tintMealPrompt() {
+        guard mealPrompt != nil, let badgeLayer else { return }
+        let ink = NSColor(calibratedRed: 0.08, green: 0.28, blue: 0.46, alpha: 1)
+        let rim = NSColor(calibratedRed: 0.48, green: 0.77, blue: 0.86, alpha: 1)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        badgeLayer.backgroundColor = (overThought ? ink : .white).cgColor
+        badgeLayer.borderColor = (overThought ? .white : rim).cgColor
+        mealText.foregroundColor = (overThought ? .white : ink).cgColor
+        CATransaction.commit()
+    }
 
     /// A magnifying glass bobbing over her head while she looks for food.
     func searching(_ on: Bool) {
@@ -1110,25 +1396,42 @@ final class PetStage: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    override func accessibilityPerformShowMenu() -> Bool {
+        guard let onRightClick else { return false }
+        DispatchQueue.main.async { onRightClick(nil) }
+        return true
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard let onChat else { return false }
+        onChat()
+        return true
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         trackingAreas.forEach { removeTrackingArea($0) }
         addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect], owner: self))
     }
 
+    override func mouseEntered(with event: NSEvent) {
+        mouseMoved(with: event)
+    }
+
     override func mouseMoved(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        let on = isOnCharacter(p)
-        if on != hovering { hovering = on; onHover?(on) }
         let onThought = badgeRect.contains(p)
-        if onThought != overThought { overThought = onThought; onThoughtHover?(onThought) }
+        let on = !onThought && isOnCharacter(p)
+        if on != hovering { hovering = on; onHover?(on) }
+        if !on && !onThought{onClearMargin?()}
+        overThought = onThought
         if let timer = pointerTimer, timer.timeInterval > 0.1 { noticePointer() }
-        if on || badgeRect.contains(p) { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+        if on || onThought { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
     }
 
     override func mouseExited(with event: NSEvent) {
         if hovering { hovering = false; onHover?(false) }
-        if overThought { overThought = false; onThoughtHover?(false) }
+        overThought = false
         NSCursor.arrow.set()
     }
 
@@ -1136,42 +1439,64 @@ final class PetStage: NSView {
     /// here because the pointer can leave without another mouse event.
     func releasePointer() {
         if hovering { hovering = false; onHover?(false) }
-        if overThought { overThought = false; onThoughtHover?(false) }
-        downOnThought = false
+        overThought = false
+        pressedThought = nil
     }
 
     /// The press started on the thought cloud, so it is not a touch on her.
-    private var downOnThought = false
+    private var pressedThought: CALayer?
+    private var downOnThought: Bool { pressedThought != nil }
+
+    // Cel indices in the unmirrored sheet. The rig has already inverted
+    // the window's transform, including any change in walking direction.
+    private static let leftTailFrames: [String: Set<Int>] = [
+        "sit": [1], "fall": [0, 2], "hang": [3], "spin": [3], "tickle": [2],
+        "gaming": [2], "music": [0], "tailwag": [2]
+    ]
+
+    static func touchRegion(_ point: CGPoint, state: String, frame: Int) -> String {
+        if state == "peek" { return point.y > 0.18 ? "head" : "body" }
+        let headLine: CGFloat = state == "hungry" || state == "lounge" ? 0.37 : 0.55
+        if point.y > headLine { return "head" }
+        let tailLeft = leftTailFrames[state]?.contains(frame) == true
+        let x = tailLeft ? 1 - point.x : point.x
+        return x > 0.66 && point.y < 0.5 ? "tail" : "body"
+    }
 
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         if badgeRect.contains(p) {
-            downOnThought = true
-            onBadgeClick?()
+            pressedThought = badgeLayer
             return
         }
-        downOnThought = false
+        pressedThought = nil
         pressed = true
         if lib.isQ {
-            // Her head is the top half of the drawing; the tail sweeps out low on the right.
             let art = rig.sourcePoint(p, from: layer)
-            let u = reversedCel ? 1 - art.x : art.x, v = art.y
-            downRegion = v > 0.55 ? "head" : (u > 0.66 && v < 0.5 ? "tail" : "body")
+            downRegion = Self.touchRegion(art, state: state, frame: index)
         }
         onMouseDown?(event)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        if downOnThought { return }
+        if downOnThought {
+            overThought = badgeRect.contains(convert(event.locationInWindow, from: nil))
+            return
+        }
+        guard pressed else { return }
         onMouseDragged?(event)
     }
 
     override func mouseUp(with event: NSEvent) {
-        pressed = false
-        if downOnThought {
-            downOnThought = false
+        if let origin = pressedThought {
+            pressedThought = nil
+            if origin === badgeLayer && badgeRect.contains(convert(event.locationInWindow, from: nil)) {
+                onBadgeClick?()
+            }
             return
         }
+        guard pressed else { return }
+        pressed = false
         onMouseUp?(event)
     }
     override func rightMouseDown(with event: NSEvent) { onRightClick?(event) }
@@ -1192,14 +1517,21 @@ final class PetStage: NSView {
             return .copy
         }
         onFileDrag?(true)
+        let urls = sender.draggingPasteboard.readObjects(forClasses:[NSURL.self],
+            options:[.urlReadingFileURLsOnly:true]) as? [URL] ?? []
+        previewDishes(WhaleDish.preview(urls))
         return .generic
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { webLink(sender) != nil ? .copy : .generic }
 
-    override func draggingExited(_ sender: NSDraggingInfo?) { onFileDrag?(false) }
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        previewDishes([])
+        onFileDrag?(false)
+    }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        previewDishes([])
         if let link = webLink(sender) {
             onFileDrag?(false)
             onLinkDropped?(link)

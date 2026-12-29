@@ -38,20 +38,25 @@ if os.path.exists(os.path.join(RAW, "dk-eat-b1.png")):
 else:
     st("eat", [("eat", None)], fps=4)
 st("gulp", [("gulp", None)], playback="once", frameMs=[450, 550, 800, 650])
-st("sleep", [("sleep", None)], fps=1)
+st("sleep", [("sleep-cuddle", 0)], fps=1)
 st("wake", [("wake", None)], playback="once", frameMs=[900, 650, 420, 900])
 st("stretch", [("stretch", None)], playback="once", frameMs=[700, 650, 420, 800])
 st("hungry", [("hungry", None)], fps=1, facing="left")
 st("sweep", [("sweep", None)], fps=4, facing="left")
-st("search", [("search", None)], fps=1.8)
+st("search", [("search", i) for i in (0, 1, 0, 3)], fps=1.8)
 st("headpat", [("headpat", None)], fps=2.5)
 st("wave", [("wave", None)], fps=5)
 st("joy", [("joy", None)], fps=5)
-st("shy", [("shy", None)], fps=2.2)
-st("think", [("think", None)], fps=1.3)
-st("listen", [("listen", None)], fps=1.4)
-st("dizzy", [("dizzy", None)], fps=4)
-st("sulk", [("sulk", None)], fps=1.2)
+# Several original sheet names are one action ahead of their drawings.
+# Author the order here so both the PNGs and their support points agree.
+st("shy", [("shy", 1), ("think", 1), ("scratch", 2), ("scratch", 1)], fps=2.2)
+st("think", [("shy", None)], fps=1.3)
+st("listen", [("think", None)], fps=1.4)
+st("dizzy", [("listen", i) for i in (2, 0, 2, 3)], fps=4)
+st("sulk", [("dizzy", None)], fps=1.2)
+st("tickle", [("tickle", 0), ("tickle", 1), ("sulk", 2), ("tickle", 3)])
+st("love", [("love", 0), ("love", 1), ("hug", 2), ("love", 3)])
+st("dance", [("dance", 0), ("dance", 1), ("joy", 1), ("dance", 3)])
 for extra in ["tickle", "tail", "peace", "spin", "dance", "aah", "celebrate", "love", "surprise", "proud",
               "angry", "cry", "sneeze", "yawn", "carry", "tea", "read", "spout",
               "typing", "gaming", "music", "coffee", "pillow", "cheer",
@@ -66,7 +71,7 @@ S["surprise"].update(playback="once", frameMs=[450, 600, 700, 1300])
 S["spout"].update(playback="once", frameMs=[400, 750, 700, 1000])
 S["tail"].update(playback="once", frameMs=[450, 650, 900, 1100])
 # Measured against her face in idle: these were drawn bigger than the rest.
-for n, k in {"tea": 0.84, "read": 0.86, "typing": 0.79, "wake": 0.86, "hungry": 0.76, "gaming": 0.92, "sleep": 0.9, "lounge": 0.78}.items():
+for n, k in {"tea": 0.84, "read": 0.86, "typing": 0.79, "wake": 0.86, "hungry": 0.76, "gaming": 0.92, "lounge": 0.78}.items():
     S[n].update(scale=k)
 for n, f in {"proud": 2, "love": 1.6, "peace": 2, "cry": 2.5, "tea": 1.4, "read": 1.2, "typing": 2.4,
              "music": 2, "coffee": 1.4, "pillow": 1.2, "tickle": 4, "gaming": 3,
@@ -77,6 +82,11 @@ S["curtsy"].update(playback="once", frameMs=[350, 450, 900, 800])
 
 def load_cells(name):
     p = os.path.join(RAW, f"dk-{name}.png")
+    if name == "sleep-cuddle" and not os.path.exists(p):
+        p = os.path.join(os.path.dirname(__file__), "..", "assets", "whale-girl-q", "sleep.png")
+        with Image.open(p) as sleep:
+            if sleep.width != sleep.height:
+                raise ValueError("睡姿需使用单幅 dk-sleep-cuddle.png")
     if not os.path.exists(p):
         return None
     a = np.asarray(Image.open(p).convert("RGBA"))
@@ -160,8 +170,8 @@ for name, spec in S.items():
     report.append(f"{name:9s} {len(frames)}f  foot={foot:.3f} top={min(tops)/CELL:.3f}")
 
 manifest = {"default": "whale-girl-q", "characters": {"whale-girl-q": {
-    "name": "鲸鱼娘", "credit": "AI 二创（Nano Banana 3）· 设定：上善 / ZipZipPipe",
-    "meta": {"cell": CELL, "mouth": [0.48, 0.58], "headTop": [0.5, 0.95]},
+    "name": "鲸鱼娘", "credit": "AI 二创（Nano Banana 3、OpenAI ImageGen）· 设定：上善 / ZipZipPipe",
+    "meta": {"revision": 2, "cell": CELL, "mouth": [0.48, 0.58], "headTop": [0.5, 0.95]},
     "states": manifest_states}}}
 with open(os.path.join(OUT, "manifest.json"), "w") as f:
     json.dump(manifest, f, ensure_ascii=False, indent=1)

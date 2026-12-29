@@ -4,80 +4,67 @@ import LocalAuthentication
 
 /// Settings and secrets for her AI brain (Pi running DeepSeek).
 enum BrainConfig {
-    private static let service = "com.dustkeeper.pet.deepseek"
-    private static let account = "DEEPSEEK_API_KEY"
-
     static var dir: URL {
         URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".dustkeeper-pet/brain")
     }
 
-    // MARK: key in the Keychain
-
-    enum SavedKey { case missing, unavailable, found(String) }
-
-    static func loadKey(allowInteraction: Bool) -> SavedKey {
-        let context = LAContext()
-        context.interactionNotAllowed = !allowInteraction
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-            kSecUseAuthenticationContext as String: context
-        ]
-        var out: CFTypeRef?
-        let result = SecItemCopyMatching(query as CFDictionary, &out)
-        if result == errSecItemNotFound { return .missing }
-        guard result == errSecSuccess, let data = out as? Data,
-              let key = String(data: data, encoding: .utf8), !key.isEmpty else { return .unavailable }
-        return .found(key)
+    // MARK: local encrypted credential
+    enum SavedKey {case missing, unavailable, found(String)}
+    enum OneRead {case value(String),busy,blocked,missing,cancelled,failed}
+    static let keyWait:TimeInterval=8
+    static func loadKey()->SavedKey {LocalCredential.current.load()}
+    static func readLocalForAnalysis(_ context:LAContext)->OneRead {
+        guard !Thread.isMainThread else{return .blocked}
+        switch loadKey(){
+        case .found(let key):return .value(key)
+        case .missing:return .missing
+        case .unavailable:return .failed
+        }
     }
-
-    @discardableResult
-    static func saveKey(_ key: String) -> Bool {
-        deleteKey()
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                                kSecAttrAccount as String: account, kSecValueData as String: Data(key.utf8),
-                                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock]
-        return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
+    static func validToken(_ key:String)->Bool{
+        (1...512).contains(key.utf8.count) && key.utf8.allSatisfy{(33...126).contains($0)}
     }
+    /// Only accept the product's DeepSeek API key input format in the UI.
+    static func acceptsInput(_ key:String)->Bool{
+        key.hasPrefix("sk-") && key.utf8.count>3 && validToken(key)
+    }
+    static func saveKey(_ key:String)->Bool{LocalCredential.current.save(key)}
+    static func deleteKey()->Bool{LocalCredential.current.remove()}
 
-    static func deleteKey() {
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                                kSecAttrAccount as String: account]
-        SecItemDelete(q as CFDictionary)
+    // This opt-in stores only the current build number. Previous releases
+    // had no explicit silent-start permission. Never transfer it on upgrade.
+    private static let autoKey="brainSilentFileOptIn.v1"
+    static var build:String? {Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String}
+    static var autoBuild:String? {UserDefaults.standard.string(forKey:autoKey)}
+    static var autoConnect:Bool {
+        get {mayResume(enabled:enabled,build:build,approved:autoBuild,afterUpgrade:false)}
+        set {
+            if newValue,let build,!build.isEmpty{UserDefaults.standard.set(build,forKey:autoKey)}
+            else{UserDefaults.standard.removeObject(forKey:autoKey)}
+        }
+    }
+    static func mayResume(enabled:Bool,build:String?,approved:String?,afterUpgrade:Bool)->Bool{
+        guard enabled,!afterUpgrade,let build,!build.isEmpty else{return false}
+        return approved==build
     }
 
     // MARK: preferences
 
-    static var enabled: Bool {
-        get { UserDefaults.standard.object(forKey: "brainEnabled") as? Bool ?? true }
-        set { UserDefaults.standard.set(newValue, forKey: "brainEnabled") }
-    }
+    @PetPreference("brainEnabled") static var enabled = true
 
     /// May she start talking on her own now and then (welcome back, found food)?
-    static var proactive: Bool {
-        get { UserDefaults.standard.object(forKey: "brainProactive") as? Bool ?? true }
-        set { UserDefaults.standard.set(newValue, forKey: "brainProactive") }
-    }
+    @PetPreference("brainProactive") static var proactive = true
 
     /// Her brain decides everything she does and says (not only what she says
     /// when you talk to her). Off: built-in reactions, the brain only for chats.
-    static var autonomy: Bool {
-        get { UserDefaults.standard.object(forKey: "brainAutonomy") as? Bool ?? true }
-        set { UserDefaults.standard.set(newValue, forKey: "brainAutonomy") }
-    }
+    @PetPreference("brainAutonomy") static var autonomy = true
 
     /// How often she thinks of something to do by herself: 0 quiet, 1 normal, 2 lively.
-    static var liveliness: Int {
-        get { UserDefaults.standard.object(forKey: "brainLiveliness") as? Int ?? 1 }
-        set { UserDefaults.standard.set(newValue, forKey: "brainLiveliness") }
-    }
+    @PetPreference("brainLiveliness") static var liveliness = 1
 
     /// Daily spending cap in US dollars (Pi reports cost in USD).
     static var dailyBudget: Double {
-        get { let v = UserDefaults.standard.double(forKey: "brainBudget"); return v > 0 ? v : 0.15 }
+        get { let v = UserDefaults.standard.double(forKey: "brainBudget"); return v.isFinite && v > 0 ? v : 0.15 }
         set { UserDefaults.standard.set(newValue, forKey: "brainBudget") }
     }
 
@@ -86,15 +73,40 @@ enum BrainConfig {
     }
 
     static func addSpent(_ usd: Double) {
+        guard usd.isFinite else{return}
         let d = UserDefaults.standard
         if d.string(forKey: "brainSpentDay") != Life.today() {
             d.set(Life.today(), forKey: "brainSpentDay")
             d.set(0, forKey: "brainSpent")
         }
-        d.set(d.double(forKey: "brainSpent") + usd, forKey: "brainSpent")
+        let value=d.double(forKey:"brainSpent")+usd
+        if value.isFinite { d.set(max(0,value),forKey:"brainSpent") }
     }
 
-    static var overBudget: Bool { spentToday >= dailyBudget }
+    // Explicit, per-user opt-in. Keep the former amount intact for rollback.
+    // nil is the absence of a local cap. Never interpret zero, corrupt input,
+    // NaN, or a large substitute amount as a request to lift the cap.
+    static let manualKey="brainManualUncapped.v1"
+    static let explicitChoice="foreground-unlimited-v1"
+    static var manualUncapped:Bool {
+        get { optedIn(UserDefaults.standard) }
+        set { UserDefaults.standard.set(newValue ? explicitChoice:"",forKey:manualKey) }
+    }
+    static func optedIn(_ defaults:UserDefaults)->Bool {
+        // The preferences store may equate integer 1 with true. An explicit
+        // string keeps corrupt numeric defaults from enabling or masking it.
+        (defaults.object(forKey:manualKey) as? String)==explicitChoice
+    }
+    static var spendingLimit:Double? {manualUncapped ? nil:dailyBudget}
+    static func permits(_ limit:Double?, spent:Double, estimate:Double)->Bool {
+        guard spent.isFinite,spent>=0,estimate.isFinite,estimate>=0,(spent+estimate).isFinite else{return false}
+        guard let limit else{return true}
+        return limit.isFinite && limit>0 && spent+estimate<=limit
+    }
+    static var overBudget: Bool {
+        guard let limit=spendingLimit else{return false}
+        return spentToday>=limit
+    }
 
     // MARK: finding Pi
 
@@ -130,9 +142,77 @@ enum BrainConfig {
 /// Pi runs DeepSeek with only her own tools (no shell, no files), her own
 /// personality instead of the coding-assistant prompt, and its own config
 /// folder so it never touches your ~/.pi.
-final class Brain {
-    enum Status: Equatable { case off, locked, starting, ready, busy, failed(String) }
+enum PetModelPolicy {
+    static let chatRoute=["--provider", "deepseek", "--model", "deepseek-flash", "--thinking", "off"]
+    static let rejection = "模型或服务地址不在允许范围。此版本不接入 Anthropic 旗下服务及 Claude 系列模型，已切回本地互动。"
 
+    // Pi can restore a different model from a session. Verify the effective
+    // route before handing it a prompt, even after starting a new session.
+    static func accepts(_ model: [String: Any]?, fake: Bool) -> Bool {
+        guard let model, let id = model["id"] as? String, let provider = model["provider"] as? String,
+              let base = model["baseUrl"] as? String, let url = URLComponents(string: base),
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              model["api"] as? String == "openai-completions" else { return false }
+        if fake {
+            return id == "fake" && provider == "petfake" && url.scheme == "http" &&
+                url.host == "127.0.0.1" && (47000..<48000).contains(url.port ?? 0) && url.path == "/v1"
+        }
+        return provider == "deepseek" && id == "deepseek-flash" &&
+            ["https://api.deepseek.com","https://api.deepseek.com/","https://api.deepseek.com/v1"].contains(base)
+    }
+}
+
+final class Brain {
+    enum Status: Equatable { case off, missing, locked, keyTimeout, starting, ready, busy, failed(String) }
+
+    // Never run a body-side effect from arguments or from an old response.
+    final class Turn {
+        private var calls=[String:String]()
+        let began=LeaseClock.now
+        private var webCalls=Set<String>()
+        private var localEvidence=false
+        func local()->Bool{
+            guard fresh,webCalls.isEmpty else{return false}
+            localEvidence=true
+            return true
+        }
+        func web(_ request:String,given:String,limit:Double?,spent:Double)->Bool{
+            guard fresh,!localEvidence,webCalls.count<3,
+                  request.utf8.count<=3200,let values=try? JSONDecoder().decode([String].self,from:Data(request.utf8)),
+                  values.count==2,!webCalls.contains(values[0]),
+                  calls[values[0]]==(values[1].isEmpty ? "pet_search":"pet_read_url"),
+                  BrainConfig.permits(limit,spent:spent,estimate:GoalAdvisor.reserveUSD*Double(1+webCalls.filter{calls[$0] != ""}.count)) else{return false}
+            let id=values[0],link=values[1]
+            if !link.isEmpty {
+                guard let url=URL(string:link),PetIntent.shareableLink(url),
+                      let detector=try? NSDataDetector(types:NSTextCheckingResult.CheckingType.link.rawValue),
+                      detector.matches(in:given,range:NSRange(given.startIndex...,in:given)).contains(where:{
+                          guard let range=Range($0.range,in:given) else{return false}
+                          return String(given[range])==link || $0.url?.absoluteString==link
+                      }) else{return false}
+            }
+            return webCalls.insert(id).inserted
+        }
+        func start(_ id:String,_ name:String)->Bool{
+            guard !id.isEmpty,!name.isEmpty,calls[id]==nil,calls.count<128 else{return false}
+            calls[id]=name
+            return true
+        }
+        func finish(_ id:String,_ name:String)->Bool{
+            guard !name.isEmpty,calls[id]==name else{return false}
+            calls[id]=""
+            return true
+        }
+        var fresh:Bool{(LeaseClock.now.elapsed(began.wall,began.up) ?? .infinity)<=120}
+        static func note(_ details:[String:Any])->(String,Double)? {
+            guard let text=details["text"] as? String,(1...60).contains(text.utf16.count),
+                  !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+                  text.range(of:#"(?i)sk-[a-z0-9_-]{8,}|\d{12,}|密码|password|passwd|token|身份证|银行卡|卡号|[\p{Cc}\p{Cf}\u2028\u2029]"#,options:.regularExpression)==nil,
+                  let minutes=(details["minutes"] as? NSNumber)?.doubleValue,(1...240).contains(minutes) else{return nil}
+            return (text,minutes)
+        }
+    }
+    private(set) var turn:Turn?
     private(set) var status: Status = .off { didSet { if status != oldValue { onStatus?(status) } } }
     var onStatus: ((Status) -> Void)?
     /// The reply starts / grows / ends (error text on failure).
@@ -143,6 +223,7 @@ final class Brain {
     var onTool: ((String, [String: Any]) -> Void)?
     /// A tool finished (name, its details).
     var onToolEnd: ((String, [String: Any]) -> Void)?
+    var onWorkspace:((String,@escaping(String?)->Void)->Void)?
     var onLocalRequest: ((String, String) -> String?)?
     /// The extension asks you something (id, title, message).
     var onConfirm: ((String, String, String) -> Void)?
@@ -153,6 +234,7 @@ final class Brain {
     private var replyStarted = false
     private var replyError: String?
     private var nextID = 0
+    private var expectedCheck: String?
     private var restarts = 0
     private var fake = false
     private var stopping = false
@@ -168,42 +250,77 @@ final class Brain {
 
     // MARK: lifecycle
 
-    private let readKey: (Bool) -> BrainConfig.SavedKey
-    private var pendingStart: UUID?
-    private(set) var keyHint = ""
-
-    init(readKey: @escaping (Bool) -> BrainConfig.SavedKey = BrainConfig.loadKey) {
-        self.readKey = readKey
+    private let readKey:()->BrainConfig.SavedKey
+    private var pendingStart:UUID?
+    private let keyWait:TimeInterval
+    private let session:BrainSession
+    var storage:BrainSession.Storage? {session.storage}
+    var keyHint:String {
+        switch storage{
+        case .encryptedFile:return "正在使用本机加密文件"
+        case .memory:return "密钥仅本次使用，断开或退出即清除"
+        case nil:return ""
+        }
+    }
+    init(session:BrainSession=BrainSession(),keyWait:TimeInterval=BrainConfig.keyWait,
+         readKey:@escaping ()->BrainConfig.SavedKey=BrainConfig.loadKey) {
+        self.session=session
+        self.keyWait=keyWait
+        self.readKey=readKey
     }
 
-    /// A Keychain prompt can stay open indefinitely. Keep the menu and local
-    /// tools responsive and discard late replies after stop or restart.
-    func start(fake: Bool = false, allowInteraction: Bool = false) {
-        guard process == nil, pendingStart == nil else { return }
-        self.fake = fake
-        stopping = false
-        if fake {
-            launch(key: nil)
-            return
-        }
-        let request = UUID()
-        pendingStart = request
+    /// A normal launch cannot touch a user's old entry. The optional auto
+    /// connection must have been deliberately granted for this same build.
+    func resumeIfApproved(enabled:Bool,build:String?,approved:String?,afterUpgrade:Bool){
+        guard BrainConfig.mayResume(enabled:enabled,build:build,approved:approved,afterUpgrade:afterUpgrade) else{return}
+        connectSaved()
+    }
+
+    /// No synchronous credential access on the main thread. A failed lookup
+    /// has no retry timer. A late result cannot resurrect a stopped session.
+    func connectSaved(){
+        guard process==nil,pendingStart==nil,storage==nil else{return}
+        let request=UUID()
+        pendingStart=request
         status = .starting
-        DispatchQueue.global(qos: .userInitiated).async { [weak self, readKey] in
-            let result = readKey(allowInteraction)
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.pendingStart == request else { return }
-                self.pendingStart = nil
-                self.keyHint = ""
-                switch result {
-                case .missing: self.status = .off
-                case .unavailable: self.status = .locked
+        DispatchQueue.main.asyncAfter(deadline:.now()+keyWait){[weak self] in
+            guard let self,self.pendingStart==request,self.process==nil else{return}
+            self.pendingStart=nil
+            self.status = .keyTimeout
+        }
+        DispatchQueue.global(qos:.userInitiated).async{[weak self,readKey] in
+            let result=readKey()
+            DispatchQueue.main.async{[weak self] in
+                guard let self,self.pendingStart==request else{return}
+                self.pendingStart=nil
+                switch result{
+                case .missing:self.status = .missing
+                case .unavailable:self.status = .locked
                 case .found(let key):
-                    self.keyHint = "已保存在钥匙串：\(key.prefix(5))…\(key.suffix(4))"
-                    self.launch(key: key)
+                    guard self.session.accept(key,as:.encryptedFile) else{self.status = .locked;return}
+                    self.restarts=0
+                    self.start()
                 }
             }
         }
+    }
+    func connectInput(_ key:String,save:Bool){
+        guard BrainConfig.acceptsInput(key),status != .busy else{return}
+        stop()
+        guard session.accept(key,as:save ? .encryptedFile:.memory) else{return}
+        restarts=0
+        start()
+    }
+
+    /// Background restarts, including Pi crash recovery, are memory-only.
+    func start(fake:Bool=false){
+        guard process==nil,pendingStart==nil else{return}
+        self.fake=fake
+        stopping=false
+        if fake{launch(key:nil);return}
+        guard case .found(let key)=session.read(session.ticket) else{status = .off;return}
+        status = .starting
+        launch(key:key)
     }
 
     private func launch(key: String?) {
@@ -251,7 +368,7 @@ final class Brain {
                     "--tools", "pet_*", "-na",
                     "--session-dir", sessions.path]
         args += fake ? ["--provider", "petfake", "--model", "fake"]
-                     : ["--provider", "deepseek", "--model", "deepseek-flash", "--thinking", "off"]
+                     : PetModelPolicy.chatRoute
         if sameDay { args.append("-c") }
 
         // Only what Pi needs: not your shell's other API keys, not your proxy settings
@@ -270,11 +387,21 @@ final class Brain {
         env["DUSTKEEPER_PET_DATA"] = dir.deletingLastPathComponent().path
         env["DUSTKEEPER_BRAIN_DIR"] = dir.path
         if fake { env["DUSTKEEPER_BRAIN_FAKE"] = "1" }
-        if let key = key { env["DEEPSEEK_API_KEY"] = key }
 
         let p = Process()
-        p.executableURL = pi
-        p.arguments = args
+        if key != nil {
+            // Keep the token out of argv, the initial environment and the RPC
+            // stream. The Node bootstrap consumes exactly one framed secret
+            // before Pi sees stdin. Unknown wrappers receive no credentials.
+            guard let entry=BrainBootstrap.nodeEntry(pi) else{
+                status = .failed("聊天需要标准 Node 版 Pi。清理判断仍可使用。");return
+            }
+            p.executableURL=URL(fileURLWithPath:"/usr/bin/env")
+            p.arguments=["node","-e",BrainBootstrap.script,entry.path]+args
+        }else{
+            p.executableURL = pi
+            p.arguments = args
+        }
         p.environment = env
         p.currentDirectoryURL = work
         let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
@@ -299,7 +426,7 @@ final class Brain {
             while true {
                 let data = err.availableData
                 if data.isEmpty { break }
-                BrainLog.write("stderr: " + String(decoding: data.prefix(2000), as: UTF8.self))
+                // Never persist arbitrary provider diagnostics or credential fragments.
             }
         }
         errReader.name = "pet-brain-stderr"
@@ -307,11 +434,17 @@ final class Brain {
             DispatchQueue.main.async { self?.ended(proc, code: proc.terminationStatus) }
         }
         do {
+            if let key {
+                // Only one sub-kilobyte frame. The read end is still owned
+                // locally, even if launching the child subsequently fails.
+                try BrainBootstrap.write(key,to:inPipe.fileHandleForWriting)
+            }
             try p.run()
         } catch {
             status = .failed("启动不了 pi：\(error.localizedDescription)")
             return
         }
+        pendingPrompt = nil
         process = p
         pid = p.processIdentifier
         stdin = inPipe.fileHandleForWriting
@@ -321,7 +454,7 @@ final class Brain {
         errReader.start()
         status = .starting
         BrainLog.write("started \(pi.path) pid=\(p.processIdentifier) fake=\(fake) continue=\(sameDay) files=\(brainFiles.path)")
-        send(["type": "get_state"])
+        requestCheck("get_state")
         // Pi answers get_state within a second; if it does not, say so instead of "starting" forever.
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
             guard let self = self, self.process === p, self.status == .starting else { return }
@@ -331,8 +464,11 @@ final class Brain {
     }
 
     func stop() {
+        turn=nil
+        expectedCheck = nil
+        pendingPrompt = nil
         pendingStart = nil
-        keyHint = ""
+        session.clear()
         stopping = true
         try? stdin?.close()
         if let p = process, p.isRunning {
@@ -345,7 +481,9 @@ final class Brain {
 
     /// The app is quitting: end Pi right away.
     func shutdown() {
+        turn=nil
         pendingStart = nil
+        session.clear()
         stopping = true
         try? stdin?.close()
         if let p = process, p.isRunning { p.terminate() }
@@ -400,23 +538,32 @@ final class Brain {
 
     /// Sends something to her. Returns false if she cannot think right now.
     @discardableResult
-    func ask(_ text: String) -> Bool {
+    func ask(_ text: String, userRequested:Bool=false) -> Bool {
+        guard !BrainConfig.manualUncapped || userRequested || fake else{return false}
         guard status == .ready, !BrainConfig.overBudget || fake else { return false }
+        turn=Turn()
         status = .busy
         replyStarted = false
         replyError = nil
+        pendingPrompt = text
         if sessionDay != Life.today() || resetContext {
             resetContext = false
             sessionDay = Life.today()
-            pendingPrompt = text
-            send(["type": "new_session"])
+            requestCheck("new_session")
         } else {
-            send(["type": "prompt", "message": text])
+            requestCheck("get_state")
         }
         return true
     }
 
-    func abort() { send(["type": "abort"]) }
+    func abort() {
+        turn=nil
+        expectedCheck = nil
+        let waiting = pendingPrompt != nil
+        pendingPrompt = nil
+        send(["type": "abort"])
+        if waiting { finishReply(error: "已取消") }
+    }
 
     func answerConfirm(id: String, yes: Bool) {
         send(["type": "extension_ui_response", "id": id, "confirmed": yes])
@@ -428,6 +575,20 @@ final class Brain {
         UserDefaults.standard.removeObject(forKey: dayKey)
         resetContext = true
         if status == .busy { abort() }
+    }
+
+    // A late response from a cancelled request cannot approve a later prompt.
+    private func requestCheck(_ command: String) {
+        let id = UUID().uuidString
+        expectedCheck = id
+        send(["type":command, "id":id])
+        DispatchQueue.main.asyncAfter(deadline:.now()+20) { [weak self] in
+            guard let self, self.expectedCheck == id, self.status == .busy else {return}
+            self.stop()
+            let error = "模型核对超时，消息没有发出。"
+            self.status = .failed(error)
+            self.finishReply(error:error)
+        }
     }
 
     private func send(_ obj: [String: Any]) {
@@ -454,7 +615,7 @@ final class Brain {
             if line.last == 0x0D { line.removeLast() }
             if linesLogged < 3 {
                 linesLogged += 1
-                BrainLog.write("out: " + String(decoding: line.prefix(200), as: UTF8.self))
+                BrainLog.write("received RPC response")
             }
             guard !line.isEmpty,
                   let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { continue }
@@ -468,22 +629,38 @@ final class Brain {
         case "response":
             let cmd = m["command"] as? String ?? ""
             let ok = m["success"] as? Bool ?? false
-            if cmd == "new_session", let text = pendingPrompt {
-                pendingPrompt = nil
+            if cmd == "get_state" || cmd == "new_session" {
+                guard let check = expectedCheck, m["id"] as? String == check else {return}
+                expectedCheck = nil
+            }
+            if cmd == "new_session", pendingPrompt != nil {
                 if ok, !resetContext {
-                    send(["type": "prompt", "message": text])
+                    requestCheck("get_state")
                 } else {
+                    pendingPrompt = nil
                     resetContext = true
                     finishReply(error: "会话更新中，请再说一次")
                 }
-            } else if cmd == "get_state" && ok {
+            } else if cmd == "get_state" {
+                let route = (m["data"] as? [String: Any])?["model"] as? [String: Any]
+                guard ok && PetModelPolicy.accepts(route, fake: fake) else {
+                    let waiting = pendingPrompt != nil
+                    stop()
+                    status = .failed(PetModelPolicy.rejection)
+                    if waiting { finishReply(error: PetModelPolicy.rejection) }
+                    return
+                }
                 restarts = 0
-                status = .ready
+                if let text = pendingPrompt, status == .busy {
+                    pendingPrompt = nil
+                    if resetContext { finishReply(error: "请再说一次") }
+                    else { send(["type":"prompt","message":text]) }
+                } else if status == .starting { status = .ready }
             } else if cmd == "prompt" && !ok {
-                BrainLog.write("prompt rejected: \(m["error"] ?? "?")")
+                BrainLog.write("prompt rejected")
                 finishReply(error: (m["error"] as? String) ?? "大脑没接住这句话")
             } else if !ok {
-                BrainLog.write("command \(cmd) failed: \(m["error"] ?? "?")")
+                BrainLog.write("RPC command failed")
             }
         case "message_update":
             guard let ev = m["assistantMessageEvent"] as? [String: Any], (ev["type"] as? String) == "text_delta",
@@ -497,7 +674,7 @@ final class Brain {
         case "message_end":
             guard let msg = m["message"] as? [String: Any], (msg["role"] as? String) == "assistant" else { return }
             if let usage = msg["usage"] as? [String: Any], let cost = usage["cost"] as? [String: Any],
-               let total = (cost["total"] as? NSNumber)?.doubleValue, total > 0, !fake {
+               let total = (cost["total"] as? NSNumber)?.doubleValue, total.isFinite, total > 0, !fake {
                 BrainConfig.addSpent(total) // the stand-in test model costs nothing
             }
             if (msg["stopReason"] as? String) == "error" {
@@ -505,15 +682,20 @@ final class Brain {
             }
         case "tool_execution_start":
             let name = m["toolName"] as? String ?? ""
-            onTool?(name, m["args"] as? [String: Any] ?? [:])
+            if status == .busy,!resetContext,turn?.start(m["toolCallId"] as? String ?? "",name)==true {
+                onTool?(name,m["args"] as? [String:Any] ?? [:])
+            }
         case "tool_execution_end":
             let name = m["toolName"] as? String ?? ""
-            let details = (m["result"] as? [String: Any])?["details"] as? [String: Any] ?? [:]
+            let result=m["result"] as? [String:Any]
+            let details=result?["details"] as? [String:Any] ?? [:]
             // A tool that asks the model by itself (pet_search) says what that cost.
-            if let usd = (details["usd"] as? NSNumber)?.doubleValue, usd > 0, usd < 1, !fake {
+            if let usd = (details["usd"] as? NSNumber)?.doubleValue, usd.isFinite, usd > 0, !fake {
                 BrainConfig.addSpent(usd)
             }
-            onToolEnd?(name, details)
+            guard status == .busy,!resetContext,let turn,turn.finish(m["toolCallId"] as? String ?? "",name) else{return}
+            let ok=m["isError"] as? Bool != true && result?["isError"] as? Bool != true && turn.fresh
+            onToolEnd?(name,ok ? details:[:])
         case "agent_settled":
             finishReply(error: replyError)
         case "extension_ui_request":
@@ -521,6 +703,13 @@ final class Brain {
             let id = m["id"] as? String ?? ""
             if method == "confirm" {
                 onConfirm?(id, m["title"] as? String ?? "", m["message"] as? String ?? "")
+            } else if method=="input",m["title"] as? String=="dustkeeper.workspace",!resetContext,
+                      let process,status == .busy,let turn,turn.fresh,let onWorkspace {
+                onWorkspace(m["placeholder"] as? String ?? "") { [weak self,weak process] value in
+                    guard let self,let process,self.process===process,self.turn===turn,self.status == .busy,!self.resetContext else{return}
+                    if let value {self.send(["type":"extension_ui_response","id":id,"value":value])}
+                    else {self.send(["type":"extension_ui_response","id":id,"cancelled":true])}
+                }
             } else if method == "input", !resetContext,
                       let value = onLocalRequest?(m["title"] as? String ?? "", m["placeholder"] as? String ?? "") {
                 send(["type": "extension_ui_response", "id": id, "value": value])
@@ -528,7 +717,7 @@ final class Brain {
                 send(["type": "extension_ui_response", "id": id, "cancelled": true])
             }
         case "extension_error":
-            BrainLog.write("extension error: \(m["event"] ?? "?") \(m["error"] ?? "?")")
+            BrainLog.write("extension error")
         case "auto_retry_end":
             if (m["success"] as? Bool) == false { replyError = (m["finalError"] as? String) ?? replyError }
         default:
@@ -537,7 +726,8 @@ final class Brain {
     }
 
     private func finishReply(error: String?) {
-        if let e = error { BrainLog.write("reply error: \(e)") }
+        turn=nil
+        if error != nil { BrainLog.write("reply error") }
         let started = replyStarted
         replyStarted = false
         replyError = nil
@@ -564,4 +754,38 @@ enum BrainLog {
             try? Data(line.utf8).write(to: url)
         }
     }
+}
+
+enum BrainBootstrap {
+    static func nodeEntry(_ path:URL)->URL? {
+        let entry=path.resolvingSymlinksInPath()
+        guard let source=try? FileHandle(forReadingFrom:entry) else{return nil}
+        defer{try? source.close()}
+        guard let head=try? source.read(upToCount:128),
+              let first=String(decoding:head,as:UTF8.self).split(separator:"\n").first,
+              first=="#!/usr/bin/env node" || first=="#!/usr/bin/node" else{return nil}
+        return entry
+    }
+    static func write(_ value:String,to handle:FileHandle)throws{
+        guard BrainConfig.acceptsInput(value) else{throw CocoaError(.fileWriteUnknown)}
+        var count=UInt16(value.utf8.count).bigEndian
+        var frame=withUnsafeBytes(of:&count){Data($0)}
+        defer{frame.resetBytes(in:0..<frame.count)}
+        frame.append(contentsOf:value.utf8)
+        try handle.write(contentsOf:frame)
+    }
+    static let script = #"""
+    const fs=require("node:fs"),url=require("node:url");
+    function read(n){
+      const data=Buffer.alloc(n);
+      for(let p=0;p<n;){const k=fs.readSync(0,data,p,n-p,null);if(!k)process.exit(1);p+=k}
+      return data;
+    }
+    const count=read(2).readUInt16BE(0);
+    if(count<4||count>512)process.exit(1);
+    const data=read(count);
+    process.env.DEEPSEEK_API_KEY=data.toString("ascii");
+    data.fill(0);
+    import(url.pathToFileURL(process.argv[1]).href).catch(()=>process.exit(1));
+    """#
 }

@@ -6,9 +6,8 @@ extension AppModel {
         guard canAct, let current = disk.report?.items.first(where: { $0.id == item.id }),
               let frames = current.frames, current.isSequence, let ticket = video.ticket,
               comparison.canStage(frames, video: video) else { return }
-        disk.phase = .confirming
-        let prompt = NSAlert()
-        prompt.messageText = "把「\(frames.project)」的 \(frames.count) 帧放进胃里？"
+        let prompt = NSAlert(review: "把「\(frames.project)」的 \(frames.count) 帧放进胃里？",
+            action: "放进胃里", risk: .warning)
         prompt.informativeText = """
         \(current.path.compactPath)
 
@@ -16,30 +15,15 @@ extension AppModel {
 
         这组帧会放进胃里并暂停自动消化，仍占用 \(Fmt.bytes(current.bytes))。你可以放回原处，或手动消化后永久删除。
         """
-        prompt.alertStyle = .warning
-        prompt.addButton(withTitle: "取消")
-        prompt.addButton(withTitle: "放进胃里")
-        guard prompt.runModal() == .alertSecondButtonReturn else {
-            disk.phase = .idle
-            return
-        }
-        disk.phase = .staging
-        let args = ["stage-frames", "--path", current.path, "--id", ticket, "--confirm"]
-        ForageCLI.shared.run(args, as: EatResult.self) { response in
-            self.disk.phase = .idle
-            self.refreshAll()
-            self.inspectDisk()
-            switch response {
-            case .success(let result):
-                if let skip = result.skipped?.first {
-                    self.alert("已保留这组帧", skip.why)
-                } else if result.eaten?.count == 1 {
-                    self.pet?.ate(bytes: result.bytes, count: 1, snacks: false)
-                    self.alert("已把 \(frames.count) 帧放进胃里", "自动消化已暂停。在「胃里」可以恢复这组帧，或手动消化以释放空间。")
-                }
-            case .failure(let error):
-                self.alert("没放进胃里，请核对胃里的记录", error.localizedDescription)
-            }
+        let scanned=disk.report?.scanned_at
+        stage(.frames(prompt,ticket,frames.count),paths:[current.path],dishes:[current.dish],valid:{
+            guard let report=self.disk.report,report.scanned_at==scanned,report.valid(at:Date()),
+                  let live=report.items.first(where:{$0.id==current.id}),live.isSequence,live.path==current.path,
+                  let seq=live.frames,comparison.canStage(seq,video:video) else{return false}
+            return !self.objectives.denyFiles([current.path,video.path])
+        }){done in
+            let args=["stage-frames","--path",current.path,"--id",ticket,"--confirm"]
+            ForageCLI.shared.run(args,as:EatResult.self,done:done)
         }
     }
 }
@@ -80,14 +64,11 @@ struct RenderProjects: View {
         if let frames = item.frames {
             Button { selection = item.id } label: {
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 6) {
-                        Text(frames.project).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
-                        Spacer(minLength: 4)
-                        Text(Fmt.bytes(item.bytes)).font(.callout).monospacedDigit().fixedSize()
-                    }
+                    ReviewRow(Text(frames.project).fontWeight(.semibold).lineLimit(1).truncationMode(.middle),
+                        Text(Fmt.bytes(item.bytes)).font(.callout).monospacedDigit().fixedSize(), spacing: 6, gap: 4)
                     let folder = frames.folder == "frames" ? "" : " · " + frames.folder
                     Text("\(frames.source) · \(frames.count) 帧" + folder)
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        .reviewNote(.caption).lineLimit(1).truncationMode(.middle)
                 }
                 .padding(.horizontal, 10).padding(.vertical, 9)
                 .background(selected ? Color.accentColor.opacity(0.15) : .clear, in: RoundedRectangle(cornerRadius: 8))
@@ -117,7 +98,7 @@ private struct FrameDetail: View {
                 VStack(alignment: .leading, spacing: 9) {
                     HStack(spacing: 8) {
                         Label("\(frames.count) 张渲染帧", systemImage: "photo.stack").font(.headline)
-                        Text("·  \(Fmt.when(frames.newest))更新").font(.callout).foregroundStyle(.secondary)
+                        Text("·  \(Fmt.when(frames.newest))更新").reviewNote()
                         Spacer()
                         Button { reveal([item.path]) } label: { Image(systemName: "folder") }
                             .buttonStyle(.borderless).help("在访达中显示 \(item.path.compactPath)")
@@ -171,11 +152,8 @@ private struct FrameDetail: View {
         .popover(isPresented: Binding(get: { zoom != nil }, set: { if !$0 { zoom = nil } })) {
             if let index = zoom, let comparison {
                 VStack(spacing: 10) {
-                    HStack {
-                        Text(sampleLabel(index)).font(.headline)
-                        Spacer()
-                        Button("关闭") { zoom = nil }.keyboardShortcut(.cancelAction)
-                    }
+                    ReviewRow(Text(sampleLabel(index)).font(.headline),
+                        Button("关闭") { zoom = nil }.keyboardShortcut(.cancelAction))
                     HStack(spacing: 10) {
                         if comparison.originals.indices.contains(index) {
                             enlarged(comparison.originals[index], title: "渲染帧")

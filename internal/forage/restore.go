@@ -43,6 +43,7 @@ func Restore(env *Env, id, batch string, rename bool) (*RestoreResult, error) {
 		if e.State != StateInStomach || (id != "" && e.ID != id) || (batch != "" && e.BatchID != batch) {
 			continue
 		}
+		e.SortMarker = ""
 		e.DigestPaused = true
 		e.Pending = "spit"
 		chosen = append(chosen, e)
@@ -58,6 +59,8 @@ func Restore(env *Env, id, batch string, rename bool) (*RestoreResult, error) {
 			if b.Gone {
 				continue
 			}
+			// Only a successful preflight may supply a target for this attempt.
+			b.PendingTo = ""
 			target, err := env.restoreTarget(e.ID, b, rename, reserved)
 			if err != nil {
 				r.Skipped = append(r.Skipped, Skip{ID: e.ID, Title: e.Title, Path: b.Orig, Why: err.Error()})
@@ -76,7 +79,7 @@ func Restore(env *Env, id, batch string, rename bool) (*RestoreResult, error) {
 			if b.Gone || b.PendingTo == "" {
 				continue
 			}
-			err := env.restoreBite(*b)
+			err := env.restoreBite(e.ID, *b)
 			if err != nil {
 				if _, statErr := os.Lstat(b.Stored); statErr != nil {
 					return nil, err
@@ -101,8 +104,17 @@ func Restore(env *Env, id, batch string, rename bool) (*RestoreResult, error) {
 }
 
 func (env *Env) restoreTarget(id string, b *Bite, rename bool, reserved map[string]bool) (string, error) {
-	if err := env.checkStored(id, b); err != nil {
-		return "", err
+	if b.TwinRestoreNS != 0 {
+		if _, ok := env.verifiedTwinRestore(id, *b); !ok {
+			return "", errTwinLedger
+		}
+	} else if err := env.checkStored(id, b); err != nil {
+		if !errors.Is(err, errStoredReplaced) {
+			return "", err
+		}
+		if _, ok := env.verifiedDeviceChange(id, *b); !ok {
+			return "", err
+		}
 	}
 	parent := filepath.Dir(b.Orig)
 	if !plainPath(parent, true) {
@@ -135,7 +147,7 @@ func (env *Env) restoreTarget(id string, b *Bite, rename bool, reserved map[stri
 	return "", errors.New("无法找到可用的名称")
 }
 
-func (env *Env) restoreBite(b Bite) error {
+func (env *Env) restoreBite(id string, b Bite) error {
 	rootDir, ok := env.stageRoot(b.Orig)
 	if !ok || filepath.Dir(b.PendingTo) != filepath.Dir(b.Orig) {
 		return errors.New("原来的位置已变化，无法恢复")
@@ -156,8 +168,20 @@ func (env *Env) restoreBite(b Bite) error {
 	if err != nil {
 		return err
 	}
-	if !fp.sameObject(b.Print) {
-		return errors.New("暂存文件已变化")
+	if b.TwinRestoreNS != 0 {
+		current, ok := env.verifiedTwinRestore(id, b)
+		if !ok || !fp.sameObject(current) {
+			return errTwinLedger
+		}
+		fp = current
+	} else if !fp.sameObject(b.Print) {
+		// A preflight review expires before the intent is saved. Repeat the
+		// entire check immediately before the no-replace rename.
+		current, ok := env.verifiedDeviceChange(id, b)
+		if !ok || !fp.sameObject(current) {
+			return errors.New("暂存文件已变化")
+		}
+		fp = current
 	}
-	return moveExclusive(env.stomachDir(), b.Stored, rootDir, b.PendingTo, fp)
+	return moveExclusive(env.stomachDir(), b.Stored, rootDir, b.PendingTo, fp, nil)
 }

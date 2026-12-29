@@ -44,6 +44,16 @@ func renderItems(env *Env, deadline time.Time) *DiskReport {
 }
 
 func largeFiles(env *Env, deadline time.Time, minimum int64) ([]DiskItem, []WorkActivity, []string) {
+	return largeInventory(env, deadline, minimum, false)
+}
+
+func largeInventory(env *Env, deadline time.Time, minimum int64, sorting bool) ([]DiskItem, []WorkActivity, []string) {
+	return collectInventory(env, deadline, minimum, sorting, nil)
+}
+
+// A manual action reuses the same visibility rules. It never accepts paths
+// from the UI and never spends its budget probing unrelated Spotlight entries.
+func collectInventory(env *Env, deadline time.Time, minimum int64, sorting bool, wanted map[string]bool) ([]DiskItem, []WorkActivity, []string) {
 	home, err := os.Stat(env.Home)
 	if err != nil {
 		return nil, nil, []string{"无法读取主目录，已跳过大文件检查。"}
@@ -58,6 +68,9 @@ func largeFiles(env *Env, deadline time.Time, minimum int64) ([]DiskItem, []Work
 		codex := name == codexWork
 		avoid := env.avoid
 		workspace := codex || name == chatWork
+		if workspace && (sorting || wanted != nil) {
+			continue
+		}
 		if workspace {
 			avoid = env.userAvoid
 		}
@@ -91,6 +104,9 @@ func largeFiles(env *Env, deadline time.Time, minimum int64) ([]DiskItem, []Work
 					return nil
 				}
 			}
+			if wanted != nil && !entry.IsDir() && !wanted[pathID(path)] {
+				return nil
+			}
 			info, err := entry.Info()
 			if err != nil {
 				unreadable = true
@@ -115,7 +131,13 @@ func largeFiles(env *Env, deadline time.Time, minimum int64) ([]DiskItem, []Work
 			if diskBytes(info) < minimum {
 				return nil
 			}
+			if sorting && env.sortKind(path) == "" {
+				return nil
+			}
 			item := DiskItem{Title: entry.Name(), Path: path, Bytes: diskBytes(info), Exact: true, Group: "review"}
+			if env.isProtected(path) {
+				item.ReviewOnly = true
+			}
 			fresh := now.Sub(info.ModTime()) < 2*time.Hour
 			switch {
 			case strings.EqualFold(filepath.Ext(path), ".rgba"):
@@ -128,6 +150,10 @@ func largeFiles(env *Env, deadline time.Time, minimum int64) ([]DiskItem, []Work
 				item.Reason = "安装包。请先确认软件已安装，并检查是否需要保留离线副本。"
 			default:
 				item.Reason = "个人文件，需由你确认是否还在使用。"
+			}
+			if !sorting && !workspace {
+				fp := filePrint(path, info)
+				item.inventory = &fp
 			}
 			items = append(items, item)
 			return nil
@@ -146,7 +172,10 @@ func largeFiles(env *Env, deadline time.Time, minimum int64) ([]DiskItem, []Work
 		items = items[:limit]
 		notes = append(notes, "仅显示占用最大的 250 个文件。")
 	}
-	annotateClones(items, deadline)
+	if !sorting && wanted == nil {
+		annotateClones(items, deadline)
+		describeLargeFiles(env, items, deadline)
+	}
 	return items, recent.ranked(), notes
 }
 

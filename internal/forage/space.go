@@ -2,6 +2,7 @@ package forage
 
 import (
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ type Space struct {
 }
 
 type SpaceItem struct {
+	Review     string `json:"review,omitempty"`
 	Group      string `json:"group"`
 	Name       string `json:"name"`
 	Path       string `json:"path"`
@@ -25,6 +27,9 @@ type SpaceItem struct {
 }
 
 func category(name string) string {
+	if partialName(name) {
+		return "未完成下载"
+	}
 	if isInstaller(name, false, true) {
 		return "安装包"
 	}
@@ -69,12 +74,37 @@ func (f *finder) space(at time.Time, prev *Space) *Space {
 		groups[key] = item
 	}
 	for p, m := range f.mcache {
-		if m.Unsafe != "" {
+		rel, _ := filepath.Rel(f.env.Home, p)
+		isStore := slices.Contains(reviewStores, rel)
+		if m.Unsafe != "" && !isStore && !f.env.knownCache(p) && cacheReviewReason(rel) == "" {
 			continue
 		}
 		dir, name := filepath.Dir(p), filepath.Base(p)
 		switch {
-		case dir == f.env.rel("Library", "Caches") || f.env.knownCache(p):
+		case p == f.env.rel(gradleCaches, "build-cache-1"):
+			if _, whole := f.mcache[f.env.rel(gradleCaches)]; !whole {
+				add("app", filepath.Base(p), p, m)
+			}
+		case contains(f.env.rel(derivedData), p):
+			add("app", filepath.Base(p), p, m)
+		case isStore || dir == f.env.rel("Library", "Caches") || f.env.knownCache(p):
+			if strings.HasSuffix(strings.ToLower(name), ".bundlemigration") {
+				name = strings.TrimSuffix(name, ".BundleMigration") + " 更新与备份"
+			}
+			switch rel {
+			case ".m2/repository":
+				name = "Maven 本地仓库"
+			case ".gradle/caches":
+				name = "Gradle 缓存"
+			case ".gradle/wrapper/dists":
+				name = "Gradle 发行包"
+			case ".npm/_npx":
+				name = "npx 临时工具"
+			case ".cargo/registry/src":
+				name = "Cargo 包源码"
+			case "go/pkg/mod":
+				name = "Go 模块仓库"
+			}
 			for _, s := range snackCaches {
 				if f.env.rel(s.glob) == p {
 					name = s.label
@@ -99,6 +129,10 @@ func (f *finder) space(at time.Time, prev *Space) *Space {
 		}
 	}
 	for key, item := range groups {
+		if item.Group == "app" {
+			rel, _ := filepath.Rel(f.env.Home, item.Path)
+			item.Review = cacheReviewReason(rel)
+		}
 		if old, ok := before[key]; ok && item.Exact && old.Exact {
 			item.DeltaBytes = item.Bytes - old.Bytes
 			item.Anomaly = item.DeltaBytes >= gb || item.DeltaBytes >= 256*mb && item.DeltaBytes >= old.Bytes/2

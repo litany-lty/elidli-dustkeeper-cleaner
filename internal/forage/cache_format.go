@@ -41,7 +41,31 @@ var fixedCaches = map[string]cacheFormat{
 
 var chromeProfile = regexp.MustCompile("^(Default|Profile [0-9]+|Guest Profile)$")
 
+// Do not infer a browser or a cache from an arbitrary "Code Cache"
+// directory. Only these profile roots qualify for manual review.
+var codeBrowserRoots = [...]struct{ path, name string }{
+	{"Library/Caches/Chromium", "Chromium"},
+	{"Library/Caches/Microsoft Edge", "Edge"},
+	{"Library/Caches/BraveSoftware/Brave-Browser", "Brave"},
+	{"Library/Caches/Vivaldi", "Vivaldi"},
+}
+
+func codeBrowser(rel string) string {
+	for _, browser := range codeBrowserRoots {
+		if rest, ok := strings.CutPrefix(rel, browser.path+"/"); ok {
+			profile, child, _ := strings.Cut(rest, "/")
+			if chromeProfile.MatchString(profile) && child == "Code Cache" {
+				return browser.name
+			}
+		}
+	}
+	return ""
+}
+
 func cacheFormatFor(rel string) cacheFormat {
+	if codeBrowser(rel) != "" {
+		return chromeCode
+	}
 	if format := fixedCaches[rel]; format != "" {
 		return format
 	}
@@ -69,7 +93,7 @@ func (e *Env) autoCache(p string) bool {
 		return false
 	}
 	switch cacheFormatFor(rel) {
-	case goBuild, pipDownloads, npmDownloads, cargoDownloads:
+	case goBuild:
 		return true
 	}
 	return false

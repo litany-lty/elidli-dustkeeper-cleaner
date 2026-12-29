@@ -1,6 +1,6 @@
 # 全身 Q 版鲸鱼娘：来源与许可
 
-本目录（`pet/assets/whale-girl-q/`）里的动作图**不属于** Dustkeeper 的 MIT 许可范围，单独按
+本目录（`pet/assets/whale-girl-q/`）里的动作图**不属于** Dustkeeper 的代码许可范围，单独按
 **CC BY-NC-SA 4.0**（署名-非商业性使用-相同方式共享 4.0 国际）使用：
 https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh-hans
 
@@ -9,7 +9,10 @@ https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh-hans
 2026 年 12 月，用 Google AI Studio 的 Nano Banana 3（`gemini-nano-banana-3`，透明背景）二创：
 先照下面这套设定画出全身 Q 版形象，再一个动作一张、每张四帧地画出全部动作。
 原始大图是 `pet/art/raw/dk-*.png`（体积大，不随仓库发布），切图、缩放、拼成动作条的脚本是 `pet/art/build_sprites.py`。
-这些图由 AI 生成，带有 Google 的 SynthID 隐形水印。
+这批原图带有 Google 的 SynthID 隐形水印。
+
+2026 年 12 月 26 日用 OpenAI ImageGen 在原睡姿基础上修正怀中小鲸的头尾，原图为
+`pet/art/raw/dk-sleep-cuddle.png`。睡眠时的呼吸由客户端驱动。其余修订取自上述原始动作帧，沿用相同署名和许可。
 
 ## 出处链（角色设定）
 

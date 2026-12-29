@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"dustkeeper/internal/strictjson"
 )
 
 // Entry states.
@@ -20,6 +22,8 @@ const (
 
 // Bite is one path that was eaten.
 type Bite struct {
+	TwinRestoreNS int64 `json:"twin_restore_ns,omitempty"` // restoration only after an interrupted isolation
+
 	Orig       string      `json:"orig"`
 	Stored     string      `json:"stored"`
 	Bytes      int64       `json:"bytes"`
@@ -31,23 +35,33 @@ type Bite struct {
 
 // Entry is one candidate that was eaten.
 type Entry struct {
-	BatchID      string    `json:"batch_id,omitempty"`
-	DigestPaused bool      `json:"digest_paused"`
-	Pending      string    `json:"pending,omitempty"`
-	KeepPath     string    `json:"keep_path,omitempty"`
-	ContentHash  string    `json:"content_hash,omitempty"`
-	ID           string    `json:"id"`
-	CandidateID  string    `json:"candidate_id"`
-	Title        string    `json:"title"`
-	Reason       string    `json:"reason"`
-	Tier         Tier      `json:"tier"`
-	Kind         string    `json:"kind"`
-	EatenAt      time.Time `json:"eaten_at"`
-	DigestAt     time.Time `json:"digest_at"`
-	Bytes        int64     `json:"bytes"`
-	Bites        []Bite    `json:"bites"`
-	State        string    `json:"state"`
-	Note         string    `json:"note,omitempty"`
+	Dish            *DishProof   `json:"work_proof,omitempty"`
+	Held            bool         `json:"held,omitempty"`
+	ManualBlocked   bool         `json:"manual_blocked,omitempty"`
+	ArchiveKind     string       `json:"archive_kind,omitempty"`
+	ArchiveActive   bool         `json:"archive_active,omitempty"`
+	ArchiveEarliest *time.Time   `json:"archive_earliest,omitempty"`
+	SortActive      bool         `json:"sort_active,omitempty"`
+	SortMarker      string       `json:"sort_marker,omitempty"`
+	SnackMarker     string       `json:"snack_marker,omitempty"`
+	BatchID         string       `json:"batch_id,omitempty"`
+	DigestPaused    bool         `json:"digest_paused"`
+	Pending         string       `json:"pending,omitempty"`
+	KeepPath        string       `json:"keep_path,omitempty"`
+	KeepPrint       *Fingerprint `json:"keep_fingerprint,omitempty"`
+	ContentHash     string       `json:"content_hash,omitempty"`
+	ID              string       `json:"id"`
+	CandidateID     string       `json:"candidate_id"`
+	Title           string       `json:"title"`
+	Reason          string       `json:"reason"`
+	Tier            Tier         `json:"tier"`
+	Kind            string       `json:"kind"`
+	EatenAt         time.Time    `json:"eaten_at"`
+	DigestAt        time.Time    `json:"digest_at"`
+	Bytes           int64        `json:"bytes"`
+	Bites           []Bite       `json:"bites"`
+	State           string       `json:"state"`
+	Note            string       `json:"note,omitempty"`
 }
 
 // Ledger is the stomach's record, ~/.dustkeeper-pet/stomach/ledger.json.
@@ -59,10 +73,22 @@ func loadLedger(env *Env) (*Ledger, error) {
 	var l Ledger
 	err := readJSON(env.ledgerPath(), &l)
 	if errors.Is(err, os.ErrNotExist) {
+		dirs, failure := os.ReadDir(env.stomachDir())
+		if failure != nil && !errors.Is(failure, os.ErrNotExist) {
+			return nil, failure
+		}
+		for _, d := range dirs {
+			if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+				return nil, errors.New("暂存记录缺失，已保留原有内容，请先核对暂存目录")
+			}
+		}
 		return &l, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if l.Entries == nil {
+		return nil, errors.New("暂存记录不完整，已暂停操作")
 	}
 	seen := map[string]bool{}
 	for i := range l.Entries {
@@ -71,18 +97,20 @@ func loadLedger(env *Env) (*Ledger, error) {
 			return nil, errors.New("账本条目不完整，暂停操作")
 		}
 		seen[e.ID] = true
+		if e.State == StateInStomach && !env.scheduledSnack(e) {
+			// No retroactive consent for previous versions, manual moves,
+			// expired grants or pending transactions.
+			e.DigestPaused = true
+		}
 		if e.State == StateInStomach && e.Pending == "" {
-			// Apply the confirmation rule to older ledgers too. Never
-			// unpause entries left by an interrupted or disputed move.
-			if !env.stagedCache(e) {
-				e.DigestPaused = true
-			}
 			for _, b := range e.Bites {
 				if !b.Gone && b.Print.Tree == "" {
 					// The old format cannot prove what moved. Retain it until
-					// the owner explicitly restores or digests this entry.
+					// the owner explicitly restores this entry.
 					e.DigestPaused = true
-					e.Note = "旧版记录缺少文件指纹，已暂停自动消化"
+					if e.Note == "" {
+						e.Note = legacyCacheNote
+					}
 					e.finish(StateSpat)
 					break
 				}
@@ -92,7 +120,12 @@ func loadLedger(env *Env) (*Ledger, error) {
 	return &l, nil
 }
 
-func saveLedger(env *Env, l *Ledger) error { return writeJSON(env.ledgerPath(), l) }
+func saveLedger(env *Env, l *Ledger) error {
+	if l.Entries == nil {
+		l.Entries = []Entry{}
+	}
+	return writeJSON(env.ledgerPath(), l)
+}
 
 func newID() string {
 	b := make([]byte, 5)
@@ -152,6 +185,22 @@ func feedable(env *Env, p string) string {
 // Eat resolves only the IDs in this scan, never a previous selection with
 // the same paths. All checks run under the same lock as the move.
 func Eat(env *Env, ids []string, snacks bool) (*EatResult, error) {
+	return EatWithDuplicates(env, ids, snacks, nil)
+}
+
+// EatWithDuplicates accepts overrides only for IDs in this request and
+// applies them to the current menu inside the same lock as the moves.
+func EatWithDuplicates(env *Env, ids []string, snacks bool, choices map[string]DuplicateChoice) (*EatResult, error) {
+	var grant *autoGrant
+	if snacks {
+		if len(ids) > 0 || len(choices) > 0 {
+			return nil, errors.New("自动吃零食和指定编号需要分开操作")
+		}
+		grant = env.Config.snacks()
+		if !grant.current(env.Config) {
+			return nil, errors.New("请先在本机开启自动暂存和到期清理")
+		}
+	}
 	unlock, err := env.lock()
 	if err != nil {
 		return nil, err
@@ -164,35 +213,168 @@ func Eat(env *Env, ids []string, snacks bool) (*EatResult, error) {
 	if !menu.fresh(env) {
 		return nil, errors.New("菜单已过期或保留时间有变化，请重新找一次食物")
 	}
-	if snacks && len(ids) > 0 {
-		return nil, errors.New("自动吃零食和指定编号需要分开操作")
-	}
-	if snacks && !env.Config.AutoSnacks {
-		return nil, errors.New("自动吃零食已关闭")
+	if snacks && !grant.current(env.Config) {
+		return nil, errors.New("自动暂存授权已变化")
 	}
 	want := map[string]bool{}
 	for _, id := range ids {
+		if want[id] && len(choices) > 0 {
+			return nil, errors.New("菜单编号重复，请重新选择")
+		}
 		want[id] = true
 	}
 	var chosen []Candidate
+	applied := 0
 	for _, c := range menu.Candidates {
-		if c.Kind == kindFrames {
+		if c.Kind == kindFrames || c.Kind == kindWorkDish {
 			continue
 		}
 		if snacks && c.Tier == TierSnack || want[c.ID] {
+			if choice, ok := choices[c.ID]; ok {
+				c, err = selectDuplicates(c, choice, env.Home)
+				if err != nil {
+					return nil, err
+				}
+				applied++
+			}
 			chosen = append(chosen, c)
 			delete(want, c.ID)
 		}
+	}
+	if len(choices) > 0 && (applied != len(choices) || len(want) != 0) {
+		return nil, errors.New("重复文件选择与当前菜单不一致，请重新扫描")
 	}
 	var skips []Skip
 	for id := range want {
 		skips = append(skips, Skip{ID: id, Why: "菜单已更新，请重新选择"})
 	}
-	return serve(env, menu, chosen, skips)
+	return serveWithGrant(env, menu, chosen, skips, grant)
 }
 
-// Feed receives files directly from a drag or CLI invocation. No old menu
-// selection can authorize this explicit action.
+// A Finder confirmation freezes both the selected object and its containing
+// directory. These witnesses are private to the invocation and never enter
+// the menu, ledger, preferences or assistant replies.
+const FeedScopeLimit = 2 << 20
+
+type feedSelection struct {
+	Path         string `json:"path"`
+	Device       uint64 `json:"device"`
+	Inode        uint64 `json:"inode"`
+	Changed      int64  `json:"changed_ns"`
+	Modified     *int64 `json:"modified_ns"`
+	ParentDevice uint64 `json:"parent_device"`
+	ParentInode  uint64 `json:"parent_inode"`
+	Tree         string `json:"tree,omitempty"`
+	deadline     time.Time
+}
+
+var errFeedChanged = errors.New("拖入清单、文件或所在目录已变化，请重新选择并确认")
+
+func (s *feedSelection) matches(fp Fingerprint) bool {
+	return s != nil && s.Modified != nil && s.Path == fp.Path && s.Device != 0 && s.Device == fp.Device && s.Inode != 0 && s.Inode == fp.Inode &&
+		s.Changed > 0 && s.Changed == fp.ChangeNS && *s.Modified == fp.ModTime.UnixNano()
+}
+
+func (s *feedSelection) parent(device, inode uint64) bool {
+	return s.ParentDevice != 0 && s.ParentDevice == device && s.ParentInode != 0 && s.ParentInode == inode
+}
+
+// inspectFeed has no mutation capability. The preview only adds the tree
+// witness to the original selection. The authorizing pass cannot replace it.
+func (env *Env) inspectFeed(body []byte, preview bool) ([]feedSelection, []Candidate, error) {
+	var inputs []feedSelection
+	options := strictjson.Defaults()
+	options.MaxBytes = FeedScopeLimit
+	if strictjson.Unmarshal(body, &inputs, options) != nil || len(inputs) == 0 || len(inputs) > 2048 {
+		return nil, nil, errFeedChanged
+	}
+	paths, keys := map[string]bool{}, map[fileKey]bool{}
+	for _, v := range inputs {
+		if len(v.Path) > 4096 || !filepath.IsAbs(v.Path) || filepath.Clean(v.Path) != v.Path || preview && v.Tree != "" {
+			return nil, nil, errFeedChanged
+		}
+		k, id := pathKey(env.homePath(v.Path)), fileKey{v.Device, v.Inode}
+		if paths[k] || keys[id] {
+			return nil, nil, errFeedChanged
+		}
+		paths[k], keys[id] = true, true
+	}
+	for k := range paths {
+		for parent := filepath.Dir(k); parent != "/"; parent = filepath.Dir(parent) {
+			if paths[parent] {
+				return nil, nil, errFeedChanged
+			}
+		}
+	}
+	deadline := time.Now().Add(25 * time.Second)
+	if !preview {
+		deadline = time.Now().Add(60 * time.Second)
+	}
+	var chosen []Candidate
+	for i, v := range inputs {
+		v.Path, v.deadline = env.homePath(v.Path), deadline
+		if time.Now().After(deadline) || feedable(env, v.Path) != "" || !v.current(env) {
+			return nil, nil, errFeedChanged
+		}
+		m := measure(v.Path, minDeadline(deadline, 15*time.Second), nil)
+		if !m.Complete || m.Unsafe != "" || !v.matches(m.Print) {
+			return nil, nil, errFeedChanged
+		}
+		tree := ""
+		if m.Print.IsDir {
+			tree = m.Print.Tree
+		}
+		if preview {
+			inputs[i].Tree = tree
+		} else if v.Tree != tree {
+			return nil, nil, errFeedChanged
+		}
+		chosen = append(chosen, feedCandidate(v.Path, m, &v))
+	}
+	for _, c := range chosen {
+		if !c.feed.current(env) {
+			return nil, nil, errFeedChanged
+		}
+	}
+	return inputs, chosen, nil
+}
+
+func PreviewFeed(env *Env, body []byte) ([]feedSelection, error) {
+	e := *env
+	if e.refreshProtection() != nil {
+		return nil, errFeedChanged
+	}
+	ledger, before, err := e.reviewLedger(errFeedChanged)
+	if err != nil {
+		return nil, errFeedChanged
+	}
+	items, _, err := e.inspectFeed(body, true)
+	if err != nil || !before.reviewUnchanged(ledger) {
+		return nil, errFeedChanged
+	}
+	return items, nil
+}
+
+func FeedSnapshot(env *Env, body []byte) (*EatResult, error) {
+	unlock, err := env.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	_, chosen, err := env.inspectFeed(body, false)
+	if err != nil {
+		return nil, err
+	}
+	return serve(env, nil, chosen, nil)
+}
+
+func feedCandidate(path string, m Measure, s *feedSelection) Candidate {
+	return Candidate{feed: s, ID: "fed", Tier: TierMeal, Kind: "fed", Title: filepath.Base(path), Reason: "你亲手喂的",
+		Paths: []string{path}, Bytes: m.Bytes, Exact: m.Complete, Newest: m.Newest, Prints: []Fingerprint{m.Print}}
+}
+
+// The legacy CLI observes its positional paths once at invocation. A malformed
+// desktop confirmation can never reach this entry point.
 func Feed(env *Env, paths []string) (*EatResult, error) {
 	unlock, err := env.lock()
 	if err != nil {
@@ -206,21 +388,43 @@ func Feed(env *Env, paths []string) (*EatResult, error) {
 		p = env.homePath(p)
 		if err != nil || raw == "" {
 			skips = append(skips, Skip{Title: raw, Path: raw, Why: "无法确定文件路径"})
-			continue
+		} else if why := feedable(env, p); why != "" {
+			skips = append(skips, Skip{Title: filepath.Base(p), Path: p, Why: why})
+		} else {
+			chosen = append(chosen, feedCandidate(p, measure(p, time.Now().Add(15*time.Second), nil), nil))
 		}
-		title := filepath.Base(p)
-		if why := feedable(env, p); why != "" {
-			skips = append(skips, Skip{Title: title, Path: p, Why: why})
-			continue
-		}
-		m := measure(p, time.Now().Add(15*time.Second), nil)
-		chosen = append(chosen, Candidate{ID: "fed", Tier: TierMeal, Kind: "fed", Title: title, Reason: "你亲手喂的",
-			Paths: []string{p}, Bytes: m.Bytes, Exact: m.Complete, Newest: m.Newest, Prints: []Fingerprint{m.Print}})
 	}
 	return serve(env, nil, chosen, skips)
 }
 
+func (s *feedSelection) validTree(fp Fingerprint) bool {
+	if !fp.IsDir {
+		return s.Tree == ""
+	}
+	if fp.Tree == "" || s.Tree != fp.Tree {
+		return false
+	}
+	m := measure(s.Path, minDeadline(s.deadline, 15*time.Second), nil)
+	return m.Complete && m.Unsafe == "" && m.Print.matches(fp)
+}
+
+func (s *feedSelection) current(env *Env) bool {
+	if time.Now().After(s.deadline) || env.isProtected(s.Path) || !plainPath(s.Path, false) {
+		return false
+	}
+	parent, err := fingerprint(filepath.Dir(s.Path))
+	if err != nil || !parent.IsDir {
+		return false
+	}
+	fp, err := fingerprint(s.Path)
+	return err == nil && s.parent(parent.Device, parent.Inode) && s.matches(fp)
+}
+
 func serve(env *Env, menu *Menu, chosen []Candidate, skips []Skip) (*EatResult, error) {
+	return serveWithGrant(env, menu, chosen, skips, nil)
+}
+
+func serveWithGrant(env *Env, menu *Menu, chosen []Candidate, skips []Skip, grant *autoGrant) (*EatResult, error) {
 	ledger, err := reconcile(env)
 	if err != nil {
 		return nil, err
@@ -234,6 +438,14 @@ func serve(env *Env, menu *Menu, chosen []Candidate, skips []Skip) (*EatResult, 
 	for _, e := range ledger.Entries {
 		used[e.CandidateID] = true
 	}
+	originals := map[string]Candidate{}
+	if menu != nil {
+		for _, c := range menu.Candidates {
+			if c.Kind == KindDuplicate {
+				originals[c.ID] = c
+			}
+		}
+	}
 	now := env.Now()
 	batch := newID()
 	res := &EatResult{Eaten: []Entry{}, Skipped: append([]Skip{}, skips...)}
@@ -242,7 +454,15 @@ func serve(env *Env, menu *Menu, chosen []Candidate, skips []Skip) (*EatResult, 
 			res.Skipped = append(res.Skipped, Skip{ID: c.ID, Title: c.Title, Why: "这一项已经吃过了"})
 			continue
 		}
-		e, skipped, err := eatOne(env, ledger, c, now, batch)
+		if original, ok := originals[c.ID]; ok {
+			if why := env.retainedDuplicateRisk(original, c); why != "" {
+				for _, p := range c.Paths {
+					res.Skipped = append(res.Skipped, Skip{ID: c.ID, Title: c.Title, Path: p, Why: why})
+				}
+				continue
+			}
+		}
+		e, skipped, err := eatOne(env, ledger, c, now, batch, grant)
 		res.Skipped = append(res.Skipped, skipped...)
 		if err != nil {
 			return res, err
@@ -282,12 +502,23 @@ func serve(env *Env, menu *Menu, chosen []Candidate, skips []Skip) (*EatResult, 
 	return res, nil
 }
 
-func eatOne(env *Env, l *Ledger, c Candidate, now time.Time, batch string) (*Entry, []Skip, error) {
+func eatOne(env *Env, l *Ledger, c Candidate, now time.Time, batch string, grant *autoGrant) (*Entry, []Skip, error) {
 	var skips []Skip
 	skip := func(p, why string) { skips = append(skips, Skip{ID: c.ID, Title: c.Title, Path: p, Why: why}) }
 	if !c.Exact || len(c.Paths) == 0 || len(c.Paths) != len(c.Prints) {
 		skip("", "未能完整盘点")
 		return nil, skips, nil
+	}
+	if grant != nil {
+		snack := !grant.immediate() && c.Tier == TierSnack && c.Kind == KindCache && env.autoCache(c.Paths[0])
+		relief := grant.immediate() && c.Tier == TierMeal && c.Kind == kindDiskCache
+		if grant.sorting != nil {
+			snack, relief = false, grant.sorting.entry == nil && c.Tier == TierMaybe && c.Kind == grant.sorting.kind && grant.sorting.path == c.Paths[0]
+		}
+		if len(c.Paths) != 1 || !(snack || relief) || !grant.current(env.Config) {
+			skip(c.Paths[0], "不在本次自动清理授权范围内")
+			return nil, skips, nil
+		}
 	}
 	if c.Kind == KindDeps {
 		if why := env.projectRisk(c, now); why != "" {
@@ -299,8 +530,8 @@ func eatOne(env *Env, l *Ledger, c Candidate, now time.Time, batch string) (*Ent
 	if c.Tier == TierSnack {
 		digest = now.Add(time.Duration(env.Config.SnackDigestHours) * time.Hour)
 	}
-	e := Entry{ID: newID(), BatchID: batch, CandidateID: c.ID, Title: c.Title, Reason: c.Reason, Tier: c.Tier, Kind: c.Kind,
-		EatenAt: now, DigestAt: digest, State: StateInStomach, Pending: "eat", DigestPaused: true, KeepPath: c.KeepPath, ContentHash: c.ContentHash}
+	e := Entry{Dish: c.dish, ID: newID(), BatchID: batch, CandidateID: c.ID, Title: c.Title, Reason: c.Reason, Tier: c.Tier, Kind: c.Kind,
+		EatenAt: now, DigestAt: digest, State: StateInStomach, Pending: "eat", DigestPaused: true, KeepPath: c.KeepPath, KeepPrint: c.KeepPrint, ContentHash: c.ContentHash}
 	dir := filepath.Join(env.stomachDir(), e.ID)
 	for i, p := range c.Paths {
 		m, why := env.checkStillFood(p, c.Prints[i], c, now)
@@ -308,11 +539,15 @@ func eatOne(env *Env, l *Ledger, c Candidate, now time.Time, batch string) (*Ent
 			skip(p, why)
 			continue
 		}
+		if grant != nil && grant.sorting == nil && !env.verifiedCache(p, p, m, time.Now().Add(12*time.Second)) {
+			skip(p, "缺少可重建的缓存证据，留在原位")
+			continue
+		}
 		dest := filepath.Join(dir, fmt.Sprintf("%03d-%s", i, filepath.Base(p)))
 		e.Bites = append(e.Bites, Bite{Orig: p, Stored: dest, Bytes: m.Bytes, Print: m.Print})
 		e.Bytes += m.Bytes
 	}
-	if len(e.Bites) == 0 {
+	if len(e.Bites) == 0 || (c.Kind == KindDuplicate || c.Kind == kindWorkDish) && len(e.Bites) != len(c.Paths) {
 		return nil, skips, nil
 	}
 	// Commit all intents before any source name can disappear.
@@ -326,6 +561,10 @@ func eatOne(env *Env, l *Ledger, c Candidate, now time.Time, batch string) (*Ent
 	moved := e.Bites[:0]
 	e.Bytes = 0
 	for _, b := range e.Bites {
+		if c.Kind == kindWorkDish && (c.dish == nil || grant != nil || env.dishGuard == nil || !env.dishGuard(b.Orig, b.Print)) {
+			skip(b.Orig, errDish.Error())
+			break
+		}
 		if c.Kind == KindDuplicate {
 			if why := env.duplicateRisk(c, b.Orig); why != "" {
 				skip(b.Orig, why)
@@ -335,9 +574,31 @@ func eatOne(env *Env, l *Ledger, c Candidate, now time.Time, batch string) (*Ent
 		root, ok := env.stageRoot(b.Orig)
 		if !ok {
 			skip(b.Orig, "位置受保护或不再支持暂存")
+			if c.Kind == kindWorkDish {
+				break
+			}
 			continue
 		}
-		err := moveExclusive(root, b.Orig, env.stomachDir(), b.Stored, b.Print)
+		if grant != nil && !grant.permits(env, l, &b) {
+			skip(b.Orig, "授权、空间或保护设置已变化，未移动")
+			continue
+		}
+		if err := env.step.before(); err != nil {
+			skip(b.Orig, err.Error())
+			continue
+		}
+		if c.feed != nil {
+			fresh := *env
+			if !c.feed.validTree(b.Print) || fresh.refreshProtection() != nil || !c.feed.current(&fresh) {
+				skip(b.Orig, errFeedChanged.Error())
+				continue
+			}
+		}
+		if (c.Kind == KindInstaller || c.Kind == KindOldMedia) && env.pendingDrop(b.Orig) {
+			skip(b.Orig, "发现续传标记或无法核对下载状态，已保留原位")
+			continue
+		}
+		err := moveExclusive(root, b.Orig, env.stomachDir(), b.Stored, b.Print, c.feed)
 		if err != nil {
 			// A failed directory sync can occur after a successful rename.
 			// Keep the durable intent for reconciliation in that case.
@@ -345,6 +606,9 @@ func eatOne(env *Env, l *Ledger, c Candidate, now time.Time, batch string) (*Ent
 				return nil, skips, err
 			}
 			skip(b.Orig, "挪不动: "+err.Error())
+			if c.Kind == kindWorkDish {
+				break
+			}
 			continue
 		}
 		stored, err := fingerprint(b.Stored)
@@ -359,7 +623,14 @@ func eatOne(env *Env, l *Ledger, c Candidate, now time.Time, batch string) (*Ent
 	}
 	e.Bites = moved
 	e.Pending = ""
-	e.DigestPaused = !env.stagedCache(&e)
+	if grant != nil && grant.sorting != nil && len(moved) == 1 {
+		e.DigestAt = now.Add(sortHold)
+		e.SortMarker = sortMarker(grant.id, &e)
+	}
+	if grant != nil && !grant.immediate() && env.stagedCache(&e) && grant.permits(env, l, &e.Bites[0]) {
+		e.SnackMarker = snackMarker(grant.id, &e)
+		e.DigestPaused = false
+	}
 	if c.Kind == kindFrames {
 		e.Note = "保留参考视频 · " + filepath.Base(c.KeepPath)
 	}
@@ -382,6 +653,16 @@ func eatOne(env *Env, l *Ledger, c Candidate, now time.Time, batch string) (*Ent
 }
 
 func (env *Env) checkStillFood(p string, fp Fingerprint, c Candidate, now time.Time) (Measure, string) {
+	if c.Kind == kindWorkDish {
+		if env.dishGuard == nil || !env.stageablePath(p) || p != fp.Path || fp.Tree == "" || protectedBy(env.userAvoid, p, true) || !plainPath(p, false) {
+			return Measure{}, errDish.Error()
+		}
+		m := measure(p, time.Now().Add(12*time.Second), nil)
+		if !soundDish(m) || !m.Print.matches(fp) {
+			return Measure{}, errDish.Error()
+		}
+		return m, ""
+	}
 	if c.Kind == kindFrames {
 		return env.checkFrameMove(p, fp, c)
 	}
@@ -391,7 +672,11 @@ func (env *Env) checkStillFood(p string, fp Fingerprint, c Candidate, now time.T
 	if choice := env.choices.Paths[p]; choice.LastID == c.ID {
 		return Measure{}, "已经选择保留"
 	}
-	m := env.measurePath(p, time.Now().Add(15*time.Second), nil)
+	deadline := time.Now().Add(15 * time.Second)
+	if c.feed != nil {
+		deadline = minTime(deadline, c.feed.deadline)
+	}
+	m := env.measurePath(p, deadline, nil)
 	if !m.Complete || !fp.matches(m.Print) {
 		return m, "盘点不完整或文件已经变化，请重新扫描"
 	}
@@ -404,27 +689,40 @@ func (env *Env) checkStillFood(p string, fp Fingerprint, c Candidate, now time.T
 			return m, "之前已恢复或保留，请重新扫描"
 		}
 	}
+	if c.Kind == "fed" && strings.HasPrefix(c.ID, "b.") {
+		return m, env.checkBlenderStage(c.ID, m)
+	}
+	if c.Kind == kindDiskFile {
+		return m, env.checkDiskFile(c, m)
+	}
+	if c.Kind == KindLogs {
+		if c.Tier != TierMaybe || !env.oldLog(p, m, now) {
+			return m, "只可单独暂存核实过的旧日志，请重新扫描"
+		}
+		return m, env.activityRisk(p, false, 72*time.Hour)
+	}
 	if c.Kind == kindDiskCache {
 		if releaseExpired(c.ID, env.Now()) {
 			return m, "盘点结果已过期，请重新盘点"
 		}
 		return m, env.cacheRisk(p, m, now, time.Now().Add(15*time.Second))
 	}
+	if c.Kind == KindDuplicate {
+		if !env.duplicateLocation(fp) || reservedMember(env.choices.restored, fp) || m.Links || m.HasUserState || len(m.Repos) != 0 {
+			return m, "位置已变化或曾经恢复，请重新扫描"
+		}
+		return m, env.activityRisk(p, m.Print.IsDir, activeWindow)
+	}
 	if why := env.repoRisk(m); why != "" {
 		return m, why
 	}
-	if c.Tier == TierSnack {
-		if c.Kind != KindCache || !m.Print.IsDir || !env.autoCache(p) || m.Links || len(m.Repos) > 0 || m.HasUserState || m.UnknownContent || env.inCheckout(p) {
-			return m, "无法确认内容可以重新生成"
+	if c.Kind == kindPartial || c.Kind == kindBuildCache {
+		if c.Tier != TierMaybe {
+			return m, "需要单独核对"
 		}
-		if now.Sub(m.Newest) < activeWindow {
-			return m, "最近有写入"
-		}
-		if why := env.activityRisk(p, m.Print.IsDir, activeWindow); why != "" {
-			return m, why
-		}
+		return m, env.remnantRisk(c.Kind, p, m, now)
 	}
-	return m, ""
+	return m, env.recheckCache(p, m, c, now)
 }
 
 func (env *Env) projectRisk(c Candidate, now time.Time) string {
@@ -456,8 +754,22 @@ func InStomach(env *Env) ([]Entry, error) {
 		return nil, err
 	}
 	out := []Entry{}
+	history, _ := env.readArchives()
 	for _, e := range l.Entries {
 		if e.State == StateInStomach {
+			e.ManualBlocked = e.missingRemovalProof()
+			e.SortActive = env.sorted(&e)
+			e.Held = env.Config.held(e.ID)
+			e.ArchiveKind = env.archiveKind(e)
+			e.ArchiveActive = e.ArchiveKind != "" && env.Config.approvedArchive(e.ID)
+			e.ArchiveEarliest = nil
+			if e.ArchiveActive && history.Last != nil {
+				for _, g := range history.Last.Groups {
+					if g.EntryKey == pathID(e.ID) && !g.Protected {
+						e.ArchiveEarliest = tptr(g.Earliest)
+					}
+				}
+			}
 			out = append(out, e)
 		}
 	}

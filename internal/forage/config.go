@@ -5,8 +5,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
+
+	"dustkeeper/internal/strictjson"
 
 	"golang.org/x/text/unicode/norm"
 )
@@ -14,6 +18,10 @@ import (
 // Config is ~/.dustkeeper-pet/config.json. Every field has a safe default, so
 // the file is optional.
 type Config struct {
+	KeepEntries      []string          `json:"keep_entries,omitempty"`
+	ArchiveApprovals map[string]string `json:"archive_approvals,omitempty"`
+	AutoSort         bool              `json:"auto_sort"`
+	AutoSortConsent  string            `json:"auto_sort_consent,omitempty"`
 	// Protect lists extra paths (absolute, or relative to home) that forage
 	// must never eat or look inside.
 	Protect []string `json:"protect"`
@@ -24,28 +32,48 @@ type Config struct {
 	SnackDigestHours int `json:"snack_digest_hours"`
 	// MealDigestDays: how long anything the user confirmed stays recoverable.
 	MealDigestDays int `json:"meal_digest_days"`
-	// AutoSnacks lets the pet eat snacks without asking.
-	AutoSnacks bool `json:"auto_snacks"`
-	// Opt in separately from moving snacks to the recoverable stomach.
-	AutoRelief bool `json:"auto_relief"`
+	// Each explicit opt-in creates a fresh UUIDv4. Clear it on opt-out.
+	// The legacy booleans alone never authorize any operation.
+	AutoSnacks           bool   `json:"auto_snacks"`
+	AutoSnacksConsent    string `json:"auto_snacks_consent,omitempty"`
+	AutoRelief           bool   `json:"auto_relief"`
+	AutoReliefConsent    string `json:"auto_relief_consent,omitempty"`
+	AutoProfiles         bool   `json:"auto_profile_scripts"`
+	AutoProfilesConsent  string `json:"auto_profile_scripts_consent,omitempty"`
+	AutoWeb              bool   `json:"auto_web"`
+	AutoWebConsent       string `json:"auto_web_consent,omitempty"`
+	AutoArchives         bool   `json:"auto_archives"`
+	AutoArchivesConsent  string `json:"auto_archives_consent,omitempty"`
+	AutoRenewable        bool   `json:"auto_renewable"`
+	AutoRenewableConsent string `json:"auto_renewable_consent,omitempty"`
 }
 
 func defaultConfig() Config {
-	return Config{SnackDigestHours: 24, MealDigestDays: 7, AutoSnacks: true}
+	return Config{SnackDigestHours: 24, MealDigestDays: 7}
 }
 
 // Env is everything forage needs from the outside world. Tests replace it.
 type Env struct {
-	Home      string
-	DataDir   string
-	Now       func() time.Time
-	Config    Config
-	Sys       System
-	fromDisk  bool
-	inputHome string
-	avoid     []string
-	userAvoid []string
-	choices   preferences
+	dishGuard func(string, Fingerprint) bool
+	// Local diagnostics only. Never accept a trace ID as an authorization.
+	operationID       string
+	step              *careStep
+	creatorFolderOnce string
+	compareModels     bool
+	// Set only by the two read-only CLI commands. Counts never include paths.
+	InspectionProgress func(stage string, completed, total int)
+	Home               string
+	DataDir            string
+	Now                func() time.Time
+	Config             Config
+	Sys                System
+	profileScripts     bool // private copy used only by the dedicated heartbeat
+	fromDisk           bool
+	inputHome          string
+	avoid              []string
+	userAvoid          []string
+	trackReserve       []string
+	choices            preferences
 
 	// Tests may point the Blender cache lookup at a disposable directory.
 	blenderCacheOverride string
@@ -124,6 +152,17 @@ func (e *Env) logPath() string        { return filepath.Join(e.DataDir, "log.jso
 func (e *Env) lockPath() string       { return filepath.Join(e.DataDir, "lock") }
 func (e *Env) rel(p ...string) string { return filepath.Join(append([]string{e.Home}, p...)...) }
 
+// Refresh the on-disk rules and protections before inspecting local data.
+// Injected environments keep their own configuration.
+func (e *Env) refreshProtection() error {
+	if e.fromDisk {
+		if err := e.loadConfig(); err != nil {
+			return err
+		}
+	}
+	return e.loadProtection()
+}
+
 func (e *Env) loadConfig() error {
 	if !plainPath(e.configPath(), true) {
 		return errors.New("配置文件路径不安全")
@@ -136,10 +175,32 @@ func (e *Env) loadConfig() error {
 	if err != nil {
 		return err
 	}
+	// Preserve unrelated app settings, but never resolve ambiguous opt-ins
+	// by relying on encoding/json's case folding or last-key-wins behaviour.
+	var fields map[string]json.RawMessage
+	opts := strictjson.Defaults()
+	opts.StrictStruct, opts.IntegerOnly = false, false
+	if err := strictjson.Unmarshal(b, &fields, opts); err != nil || fields == nil {
+		return errors.New("config.json 格式不对或有重复的设置")
+	}
+	// Every Config field can affect selection or retention. Derive the names
+	// from the schema so future protections do not silently accept aliases.
+	schema := reflect.TypeOf(Config{})
+	for i := 0; i < schema.NumField(); i++ {
+		name, _, _ := strings.Cut(schema.Field(i).Tag.Get("json"), ",")
+		for key := range fields {
+			if key != name && strings.EqualFold(key, name) {
+				return errors.New("config.json 中有大小写不一致的设置，已暂停处理")
+			}
+		}
+	}
 	cfg := defaultConfig()
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		return errors.New("config.json 格式不对: " + err.Error())
 	}
+	cfg.AutoProfiles = cfg.profileConsent() != ""
+	cfg.AutoSort = cfg.sortConsent() != ""
+	cfg.AutoWeb, cfg.AutoArchives, cfg.AutoSnacks, cfg.AutoRelief, cfg.AutoRenewable = cfg.webConsent() != "", cfg.archiveConsent() != "", cfg.snackConsent() != "", cfg.reliefConsent() != "", cfg.renewableConsent() != ""
 	if cfg.SnackDigestHours < 1 {
 		cfg.SnackDigestHours = 1
 	}
@@ -153,8 +214,9 @@ func (e *Env) loadConfig() error {
 	return nil
 }
 
-// builtinProtect excludes these paths from regular scans and all cleanup.
-// Manual inventory can inspect metadata in Codex and ChatGPT work folders.
+// builtinProtect excludes these paths from ordinary scanning, staging,
+// deletion and all automation. A separate foreground goal operation can
+// share verified working copies only in the two explicit project layouts.
 var builtinProtect = []string{
 	".ssh", ".gnupg", ".aws", ".kube", ".docker", ".config", ".password-store",
 	".gitconfig", ".netrc", ".npmrc", ".zshrc", ".zprofile", ".zshenv", ".bashrc", ".bash_profile", ".profile",
@@ -192,6 +254,18 @@ func pathKey(p string) string { return strings.ToLower(norm.NFC.String(filepath.
 func contains(base, p string) bool {
 	base, p = pathKey(base), pathKey(p)
 	return base == "/" || base == p || strings.HasPrefix(p, base+"/")
+}
+
+func containsAny(s string, terms ...string) bool {
+	return slices.ContainsFunc(terms, func(term string) bool { return strings.Contains(s, term) })
+}
+
+func hasAnyPrefix(s string, prefixes ...string) bool {
+	return slices.ContainsFunc(prefixes, func(prefix string) bool { return strings.HasPrefix(s, prefix) })
+}
+
+func hasAnySuffix(s string, suffixes ...string) bool {
+	return slices.ContainsFunc(suffixes, func(suffix string) bool { return strings.HasSuffix(s, suffix) })
 }
 
 func overlaps(a, b string) bool { return contains(a, b) || contains(b, a) }
@@ -242,7 +316,11 @@ func (e *Env) loadProtection() error {
 	}
 	// Manual render inventory honours user exclusions even inside an
 	// otherwise never-clean location. All mutation paths use the full list.
-	e.userAvoid = e.avoid
+	e.userAvoid = e.avoid[:len(e.avoid):len(e.avoid)]
+	// Preserve both sides of every restoration recipe in all ordinary
+	// scans. Restoration itself still honours every user exclusion.
+	e.trackReserve = e.trackProtections()
+	e.avoid = append(e.avoid, e.trackReserve...)
 	for _, r := range builtinProtect {
 		e.avoid = append(e.avoid, pathKey(e.rel(r)))
 	}

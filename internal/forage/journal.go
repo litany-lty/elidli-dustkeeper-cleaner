@@ -43,9 +43,16 @@ func reconcile(env *Env) (*Ledger, error) {
 }
 
 func (e *Entry) recover(env *Env) error {
+	if e.Pending == twinPending {
+		return e.recoverTwin(env)
+	}
+	if e.Pending == "archive" {
+		return e.finishArchive(env, false)
+	}
 	if e.Pending != "eat" && e.Pending != "spit" && e.Pending != "digest" {
 		return errors.New("无法识别尚未完成的操作")
 	}
+	e.SortMarker = ""
 	e.DigestPaused = true
 	e.Note = "上次操作中断，已核对并暂停自动消化"
 	kept := e.Bites[:0]
@@ -62,9 +69,15 @@ func (e *Entry) recover(env *Env) error {
 						continue
 					} // never moved
 				case "spit":
-					if filepath.Dir(b.PendingTo) == filepath.Dir(b.Orig) && plainPath(b.PendingTo, false) && b.at(b.PendingTo) {
-						b.Gone = true
-						b.RestoredTo = b.PendingTo
+					if filepath.Dir(b.PendingTo) == filepath.Dir(b.Orig) && plainPath(b.PendingTo, false) {
+						if b.at(b.PendingTo) || env.restoredTwinAfterRemount(e, b) {
+							b.Gone = true
+							b.RestoredTo = b.PendingTo
+						} else if b.TwinRestoreNS != 0 {
+							return errTwinLedger
+						}
+					} else if b.TwinRestoreNS != 0 && b.PendingTo != "" {
+						return errTwinLedger
 					}
 				case "digest":
 					b.Gone = true
@@ -110,6 +123,8 @@ func (env *Env) validBite(id string, b Bite) bool {
 	return ok && len(prefix) >= 3 && strings.Trim(prefix, "0123456789") == "" && name == filepath.Base(b.Orig)
 }
 
+var errStoredReplaced = errors.New("胃里的文件已被替换")
+
 func (env *Env) checkStored(id string, b *Bite) error {
 	if !env.validBite(id, *b) {
 		return errors.New("胃里的路径不安全")
@@ -122,7 +137,7 @@ func (env *Env) checkStored(id string, b *Bite) error {
 		b.Print = fp
 	} // an existing pre-upgrade entry
 	if !b.Print.sameObject(fp) {
-		return errors.New("胃里的文件已被替换")
+		return errStoredReplaced
 	}
 	return nil
 }
@@ -165,7 +180,7 @@ func parentDir(base, p string) (*fsops.Dir, error) {
 	return root.OpenDir([]byte(rel))
 }
 
-func moveExclusive(srcRoot, src, dstRoot, dst string, fp Fingerprint) error {
+func moveExclusive(srcRoot, src, dstRoot, dst string, fp Fingerprint, feed *feedSelection) error {
 	from, err := parentDir(srcRoot, src)
 	if err != nil {
 		return err
@@ -176,13 +191,14 @@ func moveExclusive(srcRoot, src, dstRoot, dst string, fp Fingerprint) error {
 		return err
 	}
 	defer to.Close()
-	id, token, blocked, err := from.StatEntryWithBlocked(filepath.Base(src))
-	if err != nil {
-		return err
+	if feed != nil {
+		parent, _, err := from.Stat()
+		if err != nil || feed.Path != src || !feed.parent(parent.Device, parent.Inode) || !feed.matches(fp) {
+			return errFeedChanged
+		}
 	}
-	if blocked || id.Inode != fp.Inode || id.Device != fp.Device || (id.Kind != "regular" && id.Kind != "directory") ||
-		(id.Kind == "directory") != fp.IsDir || token.Size != fp.Size || token.MTimeNS != fp.ModTime.UnixNano() || token.CTimeNS != fp.ChangeNS {
-		return errors.New("文件已变化或无法安全移动")
+	if err := checkMoveSource(from, src, fp); err != nil {
+		return err
 	}
 	if err := fsops.RenameNoReplace(from, filepath.Base(src), to, filepath.Base(dst)); err != nil {
 		return err
@@ -191,6 +207,18 @@ func moveExclusive(srcRoot, src, dstRoot, dst string, fp Fingerprint) error {
 		return fmt.Errorf("同步目标目录: %w", err)
 	}
 	return fsops.DurableDir(from)
+}
+
+func checkMoveSource(from *fsops.Dir, src string, fp Fingerprint) error {
+	id, token, blocked, err := from.StatEntryWithBlocked(filepath.Base(src))
+	if err != nil {
+		return err
+	}
+	if blocked || id.Inode != fp.Inode || id.Device != fp.Device || (id.Kind != "regular" && id.Kind != "directory") ||
+		(id.Kind == "directory") != fp.IsDir || token.Size != fp.Size || token.MTimeNS != fp.ModTime.UnixNano() || token.CTimeNS != fp.ChangeNS {
+		return errors.New("文件已变化或无法安全移动")
+	}
+	return nil
 }
 
 // Remove only the named child of a validated entry directory. If necessary,
@@ -211,6 +239,9 @@ func removeStored(p string, expected Fingerprint) error {
 		expected.Size != current.Size || !expected.ModTime.Equal(current.ModTime)) {
 		return errors.New("删除前发现暂存文件发生变化")
 	}
+	if !expected.IsDir {
+		return root.Remove(name)
+	}
 	if err := root.RemoveAll(name); err == nil {
 		return nil
 	}
@@ -223,16 +254,10 @@ func removeStored(p string, expected Fingerprint) error {
 	return root.RemoveAll(name)
 }
 
-// Audit first reconciles every durable intent, then checks both directions
-// of the old ledger/contents relationship. A file without an original path
-// is reported in place: guessing that destination would risk overwriting it.
+// Audit checks a snapshot without replaying pending moves, creating a
+// lock file or rewriting an older ledger. In-flight entries stay disputed.
 func Audit(env *Env) ([]Skip, error) {
-	unlock, err := env.lock()
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
-	l, err := reconcile(env)
+	l, err := loadLedger(env)
 	if err != nil {
 		return nil, err
 	}
@@ -240,7 +265,18 @@ func Audit(env *Env) ([]Skip, error) {
 }
 
 func auditInventory(env *Env, l *Ledger) ([]Skip, error) {
+	issues, _, err := reviewInventory(env, l)
+	return issues, err
+}
+
+// reviewInventory is read-only, including with respect to its ledger argument.
+// Count paths independently; one changed sibling must not clear another.
+func reviewInventory(env *Env, l *Ledger) ([]Skip, int, error) {
+	if !plainPath(env.stomachDir(), true) {
+		return nil, 0, errors.New("暂存目录经过符号链接")
+	}
 	issues := []Skip{}
+	deviceChanges := 0
 	expected := map[string]bool{}
 	for _, e := range l.Entries {
 		if e.State != StateInStomach {
@@ -251,17 +287,30 @@ func auditInventory(env *Env, l *Ledger) ([]Skip, error) {
 				continue
 			}
 			expected[b.Stored] = true
+			if e.Pending != "" || b.PendingTo != "" {
+				issues = append(issues, Skip{ID: e.ID, Title: e.Title, Path: b.Stored, Why: "操作尚未完成，已保留待核对"})
+				continue
+			}
 			if err := env.checkStored(e.ID, &b); err != nil {
+				if errors.Is(err, errStoredReplaced) {
+					if _, ok := env.verifiedDeviceChange(e.ID, b); ok {
+						deviceChanges++
+						continue
+					}
+					if current, statErr := fingerprint(b.Stored); statErr == nil && current.Device != b.Print.Device && current.Inode == b.Print.Inode {
+						err = errors.New("设备号有变化，暂未通过完整核对。原样保留，未确认文件被替换。")
+					}
+				}
 				issues = append(issues, Skip{ID: e.ID, Title: e.Title, Path: b.Stored, Why: err.Error()})
 			}
 		}
 	}
 	dirs, err := os.ReadDir(env.stomachDir())
 	if errors.Is(err, os.ErrNotExist) {
-		return issues, nil
+		return issues, deviceChanges, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	for _, dir := range dirs {
 		if !dir.IsDir() {
@@ -270,7 +319,7 @@ func auditInventory(env *Env, l *Ledger) ([]Skip, error) {
 		parent := filepath.Join(env.stomachDir(), dir.Name())
 		files, err := os.ReadDir(parent)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		for _, file := range files {
 			p := filepath.Join(parent, file.Name())
@@ -279,5 +328,5 @@ func auditInventory(env *Env, l *Ledger) ([]Skip, error) {
 			}
 		}
 	}
-	return issues, nil
+	return issues, deviceChanges, nil
 }

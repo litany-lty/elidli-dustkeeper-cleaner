@@ -6,8 +6,27 @@ import Foundation
 /// (82M parameters, Apache 2.0; 55 Chinese female voices) through sherpa-onnx
 /// (Apache 2.0), the same library as her ears. Nothing leaves the Mac and it
 /// costs nothing; the model (about 140 MB) is downloaded once, when you let her speak.
-final class Mouth: NSObject, URLSessionDownloadDelegate {
-    static let shared = Mouth()
+final class Mouth: NSObject {
+    private static weak var loaded:Mouth?
+    static let shared:Mouth = {
+        let value=Mouth()
+        loaded=value
+        return value
+    }()
+    // Never load an audio engine in response to pressure. The serial model
+    // queue guarantees that an in-flight decode or synthesis finishes first.
+    static func releaseIdleModel() {
+        #if SHERPA
+        guard let owner=loaded,!owner.speaking,let job=owner.unload,!job.isCancelled else{return}
+        owner.unload=nil
+        job.cancel()
+        owner.queue.async { [weak owner] in
+            guard let owner,let engine=owner.tts else{return}
+            SherpaOnnxDestroyOfflineTts(engine)
+            owner.tts=nil
+        }
+        #endif
+    }
 
     /// off: silent (the little "pi-pu" blips as before); replies: when she
     /// answers you, reminds you or tells you about your day; all: everything she says.
@@ -168,68 +187,8 @@ final class Mouth: NSObject, URLSessionDownloadDelegate {
         return running != 0
     }
 
-    // MARK: - the model, downloaded once
-
-    private(set) var downloading = false
-    private var onProgress: ((Double) -> Void)?
-    private var onDownloaded: ((Bool) -> Void)?
-    private var session: URLSession?
-
-    func download(progress: @escaping (Double) -> Void, done: @escaping (Bool) -> Void) {
-        guard !downloading else { return }
-        downloading = true
-        onProgress = progress
-        onDownloaded = done
-        try? FileManager.default.createDirectory(at: Self.dir, withIntermediateDirectories: true)
-        let s = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
-        session = s
-        s.downloadTask(with: Self.modelURL).resume()
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
-                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        guard totalBytesExpectedToWrite > 0 else { return }
-        onProgress?(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        // The temporary file goes away when this returns: move it first.
-        let archive = Self.dir.appendingPathComponent("model.tar.bz2")
-        try? FileManager.default.removeItem(at: archive)
-        let code = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
-        guard code == 200, (try? FileManager.default.moveItem(at: location, to: archive)) != nil else {
-            finishDownload(false)
-            return
-        }
-        DispatchQueue.global(qos: .utility).async {
-            let tar = Process()
-            tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-            tar.arguments = ["-xjf", archive.path, "-C", Self.dir.path]
-            do {
-                try tar.run()
-                tar.waitUntilExit()
-            } catch {}
-            try? FileManager.default.removeItem(at: archive)
-            // espeak-ng's data (GPL-3.0) comes in the archive but sherpa-onnx 2.x no longer reads it.
-            try? FileManager.default.removeItem(at: Self.modelDir.appendingPathComponent("espeak-ng-data"))
-            DispatchQueue.main.async { self.finishDownload(self.modelReady) }
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if error != nil { finishDownload(false) }
-    }
-
-    private func finishDownload(_ ok: Bool) {
-        guard downloading else { return }
-        downloading = false
-        session?.finishTasksAndInvalidate()
-        session = nil
-        let done = onDownloaded
-        onDownloaded = nil
-        onProgress = nil
-        done?(ok)
-    }
+    lazy var installer=SpeechDownload(source:Self.modelURL,root:Self.dir,
+        unused:Self.modelDir.appendingPathComponent("espeak-ng-data")) { [weak self] in self?.modelReady==true }
 
     // MARK: - speaking
 
@@ -268,7 +227,7 @@ final class Mouth: NSObject, URLSessionDownloadDelegate {
     @discardableResult
     func say(_ text: String, tone: Tone? = nil, anyway: Bool = false, done: (() -> Void)? = nil) -> Bool {
         #if SHERPA
-        guard anyway ? installed : (ready && SFX.on) else { return false }
+        guard !SFX.meeting, anyway ? installed : (ready && SFX.on) else { return false }
         let line = Self.speakable(text)
         guard line.contains(where: { $0.isLetter }) else { return false }
         unload?.cancel()
@@ -300,7 +259,7 @@ final class Mouth: NSObject, URLSessionDownloadDelegate {
     /// Load the model while you are still talking to her.
     func warmUp() {
         #if SHERPA
-        guard ready, SFX.on else { return }
+        guard ready, SFX.on, !SFX.meeting else { return }
         sleepLater()
         queue.async { [weak self] in
             guard let self = self, self.tts == nil else { return }
@@ -546,7 +505,8 @@ final class Mouth: NSObject, URLSessionDownloadDelegate {
         out = sub(out, #"\s+"#) { _ in " " }
         out = sub(out, #"[，]{2,}"#) { _ in "，" }
         out = sub(out, #"[，\s]+([。！？])"#) { m in m[1] }
-        return out.trimmingCharacters(in: CharacterSet(charactersIn: "， ").union(.whitespacesAndNewlines))
+        // Removing actions or symbols can bring two previously separated words together.
+        return Persona.wording(out.trimmingCharacters(in: CharacterSet(charactersIn: "， ").union(.whitespacesAndNewlines)))
     }
 
     /// Words the model reads oddly or not at all, the way people here say them.

@@ -64,25 +64,44 @@ type Fingerprint struct {
 	Tree     string    `json:"tree"`
 }
 
+// DuplicateFile is a member of a verified group, including its default keeper.
+type DuplicateFile struct {
+	Path       string `json:"path"`
+	Bytes      int64  `json:"bytes"`
+	CloneGroup string `json:"clone_group,omitempty"`
+}
+
+// DuplicateChoice is an explicit subset of an existing menu candidate.
+type DuplicateChoice struct {
+	KeepPath string   `json:"keep_path"`
+	Paths    []string `json:"paths"`
+}
+
 // Candidate is one piece of food: one or more paths found by one rule.
 type Candidate struct {
-	ID          string        `json:"id"`
-	Tier        Tier          `json:"tier"`
-	Kind        string        `json:"kind"`
-	Title       string        `json:"title"`
-	Reason      string        `json:"reason"`
-	Paths       []string      `json:"paths"`
-	Bytes       int64         `json:"bytes"`
-	Exact       bool          `json:"size_exact"`
-	Newest      time.Time     `json:"newest_mtime"`
-	Prints      []Fingerprint `json:"fingerprints"`
-	KeepPath    string        `json:"keep_path,omitempty"`
-	ContentHash string        `json:"content_hash,omitempty"`
-	Selected    bool          `json:"selected"` // default tick state in the menu
+	dish           *DishProof
+	feed           *feedSelection
+	ID             string          `json:"id"`
+	Tier           Tier            `json:"tier"`
+	Kind           string          `json:"kind"`
+	Title          string          `json:"title"`
+	Reason         string          `json:"reason"`
+	Paths          []string        `json:"paths"`
+	Bytes          int64           `json:"bytes"`
+	Exact          bool            `json:"size_exact"`
+	Newest         time.Time       `json:"newest_mtime"`
+	Prints         []Fingerprint   `json:"fingerprints"`
+	KeepPath       string          `json:"keep_path,omitempty"`
+	KeepPrint      *Fingerprint    `json:"keep_fingerprint,omitempty"`
+	KeepLocked     bool            `json:"keep_locked,omitempty"`
+	DuplicateFiles []DuplicateFile `json:"duplicate_files,omitempty"`
+	ContentHash    string          `json:"content_hash,omitempty"`
+	Selected       bool            `json:"selected"` // default tick state in the menu
 }
 
 // Menu is the result of one scan.
 type Menu struct {
+	PolicyVersion    int         `json:"policy_version"`
 	SnapshotID       string      `json:"snapshot_id"`
 	SnackDigestHours int         `json:"snack_digest_hours"`
 	MealDigestDays   int         `json:"meal_digest_days"`

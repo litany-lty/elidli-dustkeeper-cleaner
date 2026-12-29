@@ -298,6 +298,9 @@ final class NoteBoard {
             y = min(max(vf.minY + 4, y), vf.maxY - size.height - 4)
         }
         panel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
+        #if CLOSEOUT_TESTS
+        if NSApp.activationPolicy() == .prohibited {panel.setFrameOrigin(NSPoint(x:-30000,y:-30000))}
+        #endif
         fade(panel, in: true, duration: 0.3)
         var note = Note(panel: panel, host: host, text: text, tilt: tilt, cardHeight: cardHeight, work: nil)
         let work = DispatchWorkItem { [weak self, weak panel] in

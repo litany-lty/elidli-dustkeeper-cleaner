@@ -102,7 +102,10 @@ func TestDiskCacheFormatsAndReadOnlyScope(t *testing.T) {
 			t.Fatal(item)
 		}
 	}
-	if active != 10 {
+	if items[f.p(consentCache)].Actionable || items[f.p(".cache/cycles/kernels")].Actionable {
+		t.Fatal("file names alone authorized permanent deletion")
+	}
+	if active != 8 {
 		t.Fatalf("unexpected actionable matches %d: %+v", active, items)
 	}
 	if res, err := Release(f.env, []string{items[f.p(".npm/_npx")].ID}); err != nil || res.DeletedCount != 0 || len(res.Skipped) != 1 || exists(f.env.DataDir) {
@@ -133,13 +136,16 @@ func TestReleaseRechecksRecognizedCacheLayoutsAfterMove(t *testing.T) {
 	items := f.disk()
 	var ids []string
 	for _, item := range items {
+		if item.Path == f.p(".cache/cycles/kernels") && !item.Actionable {
+			continue
+		}
 		if !item.Actionable {
 			t.Fatal(item)
 		}
 		ids = append(ids, item.ID)
 	}
 	r, err := Release(f.env, ids)
-	if err != nil || r.DeletedCount != 3 || len(r.Skipped) != 0 {
+	if err != nil || r.DeletedCount != 2 || len(r.Skipped) != 0 || !exists(f.p(kernel+"0059E686E15E7680CF7B5C3C04952CFC.bin")) {
 		t.Fatal(err, r)
 	}
 	for _, rel := range []string{
@@ -361,5 +367,38 @@ func TestManualDigestRejectsModifiedTree(t *testing.T) {
 	r, err := Digest(f.env, []string{entry.ID})
 	if err != nil || r.Bytes != 0 || len(r.Errors) != 1 || !exists(added) {
 		t.Fatal(err, r)
+	}
+}
+
+func TestManualBrowserCodeCachesOnly(t *testing.T) {
+	for _, b := range codeBrowserRoots {
+		t.Run(b.name, func(t *testing.T) {
+			f := idleFixture(t)
+			root := b.path + "/Profile 2/Code Cache"
+			f.file(root+"/js/0123456789abcdef_0", 24<<10)
+			check := func(want bool) {
+				t.Helper()
+				row, ok := f.disk()[f.p(root)]
+				if !ok || row.Actionable != want || f.env.autoCache(f.p(root)) || f.env.Config.directCache(chromeCode) {
+					t.Fatalf("manual=%v row=%+v", want, row)
+				}
+			}
+			check(false)
+			f.file(root+"/js/index", 24)
+			f.file(root+"/js/index-dir/the-real-index", 128)
+			check(true)
+			f.file(root+"/wasm/0123456789abcdef_1", 24<<10)
+			check(false)
+			f.file(root+"/wasm/index", 24)
+			f.file(root+"/wasm/index-dir/the-real-index", 128)
+			check(true)
+			f.file(root+"/js/project.psd", 24<<10)
+			check(false)
+			for _, rel := range []string{b.path + "/Work/Code Cache", root + "/nested", b.path + "/Default/Cache", b.path + "/Profile 1/Cookies", b.path + "/Default/GPUCache", "Documents/" + root} {
+				if cacheFormatFor(rel) != "" {
+					t.Fatal(rel)
+				}
+			}
+		})
 	}
 }

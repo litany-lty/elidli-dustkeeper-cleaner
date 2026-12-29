@@ -4,18 +4,17 @@ import EventKit
 /// Calendar settings (on this Mac only).
 enum AgendaPrefs {
     private static let d = UserDefaults.standard
-    private static func flag(_ k: String, _ def: Bool) -> Bool { d.object(forKey: k) as? Bool ?? def }
 
     /// She reads your calendar and reminds you.
-    static var enabled: Bool { get { flag("agenda.on", true) } set { d.set(newValue, forKey: "agenda.on") } }
+    @PetPreference("agenda.on") static var enabled = true
     /// Minutes before an event she tells you.
-    static var lead: Int { get { d.object(forKey: "agenda.lead") as? Int ?? 10 } set { d.set(newValue, forKey: "agenda.lead") } }
+    @PetPreference("agenda.lead") static var lead = 10
     /// Once more when it starts.
-    static var atStart: Bool { get { flag("agenda.atStart", true) } set { d.set(newValue, forKey: "agenda.atStart") } }
+    @PetPreference("agenda.atStart") static var atStart = true
     /// While an event is on she keeps you quiet company, says when it is nearly over, and when it is done.
-    static var company: Bool { get { flag("agenda.company", true) } set { d.set(newValue, forKey: "agenda.company") } }
+    @PetPreference("agenda.company") static var company = true
     /// The first time you are at the computer each day she tells you what is on.
-    static var briefing: Bool { get { flag("agenda.briefing", true) } set { d.set(newValue, forKey: "agenda.briefing") } }
+    @PetPreference("agenda.briefing") static var briefing = true
     static var briefedDay: String { get { d.string(forKey: "agenda.briefed") ?? "" } set { d.set(newValue, forKey: "agenda.briefed") } }
     static var snoozed: [String: Date] {
         get { d.dictionary(forKey: "agenda.snoozed") as? [String: Date] ?? [:] }

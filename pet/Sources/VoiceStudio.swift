@@ -117,7 +117,7 @@ struct VoiceStudioView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if !Mouth.shared.installed {
-                Text("还没装声音模型：右键她 → 设置 → 她的声音 → 让她开口说话").foregroundColor(.secondary)
+                Text("还没装声音模型：右键她 → 设置 → 声音与语音 → 让她开口说话").foregroundColor(.secondary)
             }
             HStack {
                 Text("挑一个声音").font(.headline)

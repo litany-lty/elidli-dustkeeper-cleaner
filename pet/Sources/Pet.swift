@@ -17,6 +17,8 @@ final class PetController {
     let bubble = BubblePanel()
     let card: CardPanel
     let chat = ChatPanel()
+    private var conversation = ConversationIntent()
+    private var lastAnswerText = ""
     let confirm = ConfirmPanel()
     let size: CGFloat
     private let life = Life.shared
@@ -25,12 +27,16 @@ final class PetController {
     private(set) weak var brain: Brain?
 
     var menuProvider: (() -> NSMenu)?
-    var onOpenMenu: (() -> Void)?
+    var onOpenMenu: ((FoodFilter, Bool) -> Void)?
+    var onFocusUpdate: (() -> Void)?
     var onOpenDisk: ((DiskFilter) -> Void)?
+    var onOpenCoach: (() -> Void)?
     var onMeetingTask: ((String) -> Void)?
     var menuOpen = false
+    private var menuPanel: PetMenuPanel?
 
     var isShown: Bool { window.isVisible }
+    var isPinned: Bool { window.pin != nil || roamer?.chosenSeat == true }
 
     // What she is doing.
     private var transientUntil = Date.distantPast
@@ -46,7 +52,28 @@ final class PetController {
     private var webSearching = false
     private var thinkingSince = Date()
     /// A full-screen app (a film, a slideshow, a game) is in front: keep still and quiet.
-    private var quiet = false
+    private var systemQuiet = false
+    private var quiet: Bool { systemQuiet || focusing || SFX.meeting }
+    private var focusEnd = UserDefaults.standard.object(forKey: "petFocusEnd") as? Date {
+        didSet {
+            UserDefaults.standard.set(focusEnd, forKey: "petFocusEnd")
+            updateFocusTimer()
+        }
+    }
+    var focusing: Bool { (focusEnd ?? .distantPast) > Date() }
+    var focusCountdown: String? {
+        guard let end = focusEnd else { return nil }
+        let remaining = Int(ceil(end.timeIntervalSinceNow))
+        guard remaining > 0 else { return nil }
+        return String(format: "%02d:%02d", remaining / 60, remaining % 60)
+    }
+    private var focusTimer: Timer?
+    private var focusCue: Date?
+    private var localResponse: DispatchWorkItem?
+    private var game = HandGame()
+    private var lastGesture: (CompanionRequest.Gesture, Date)?
+    private var offeredHugUntil = Date.distantPast
+    private var waitingForHand: Bool { game.waiting(at: Date()) }
 
     // When things last happened.
     private var lastLive = Date()
@@ -81,15 +108,21 @@ final class PetController {
     private var longPress: DispatchWorkItem?
     private var meltWork: DispatchWorkItem?
     private var dwellWork: DispatchWorkItem?
-    private var thoughtHoverWork: DispatchWorkItem?
+    private var cardDismissWork: DispatchWorkItem?
     private var longPressed = false
     private var awake: NSObjectProtocol?
     private var thoughtShown: String?
-    private var nextTreatLine: String?
 
     // Dragging and falling.
     private var downMouse = NSPoint.zero
     private var downOrigin = NSPoint.zero
+    private var dropPause = DropPause()
+    private var dropCue: DispatchWorkItem?
+    private var wave = PointerWave()
+    private var lastWave = -Double.infinity
+    private var greeting = GreetingSequence()
+    private var highFiveUntil = -Double.infinity
+    private var lastRoom = -Double.infinity
     private var lastDrag = (point: NSPoint.zero, time: Date())
     private var leanAngle: CGFloat = 0
     private var shakeTurns: [Date] = []
@@ -106,12 +139,16 @@ final class PetController {
     private var tone: Voice.Tone = .normal
     private var agendaRequest: Range<Int>?
     private var cityRequest: String?
+    private var webSource:String?
     private var focusTime = FocusTime()
 
     // Her AI brain in charge (see "the AI in charge").
     private var mindQueue: [MindEvent] = []
     /// What the reply now arriving answers (nil: no reply under way).
     private var mindRun: MindEvent.Kind?
+    private var workspace:WorkspaceTurn? {willSet{workspace?.cancel()}}
+    var onWorkspace:((WorkspaceRequest)->Void)?
+    private var activeWorkKey:String?
     /// After a failure of something she started herself, she runs on her own for a while.
     private var mindPausedUntil = Date.distantPast
     private var mindAborting = false
@@ -120,9 +157,11 @@ final class PetController {
     private var nextTickGap: TimeInterval = 120
     private var lastTouchAsk = Date.distantPast
     private var tagStream = TagStream()
+    private var replyWording = Persona.Wording()
     /// The reply arriving has started speaking / is to stay silent.
     private var replySpoken = false
     private var replyMuted = false
+    private var spontaneousLine = ""
     /// Her reply goes out loud as it arrives, a sentence at a time.
     private var mouthLive = false
     private var mouthLine = ""
@@ -135,10 +174,7 @@ final class PetController {
     private var followUps = 0
     private var followUpDue = false
     private var followUpListening = false
-    static var followUpOn: Bool {
-        get { UserDefaults.standard.object(forKey: "ears.followUp") as? Bool ?? true }
-        set { UserDefaults.standard.set(newValue, forKey: "ears.followUp") }
-    }
+    @PetPreference("ears.followUp") static var followUpOn = true
     private var mouthTimer: Timer?
     /// How much what she is saying out loud right now matters (nil: silent).
     private var mouthLevelNow: Mouth.Level?
@@ -173,6 +209,13 @@ final class PetController {
     private var walkTimer: Timer?
     /// Lets clicks fall through the transparent parts of her stage window.
     private var clickThroughTimer: Timer?
+    private let controls = CoveredControls()
+    private var pointerSample: (CGPoint, TimeInterval)?
+    private var courtesy: CourtesyMove?
+    private var allowCourtesyAfter = -Double.infinity
+    var makeWay = PetPrefs.makeWay {
+        didSet { if !makeWay { returnFromCourtesy() } }
+    }
     private var walkFrom = NSPoint.zero
     private var walkToX: CGFloat = 0
     private var walkStep = 0
@@ -180,7 +223,6 @@ final class PetController {
 
     private var lifeTimer: Timer?
     private var forageTimer: Timer?
-    private var eatTimer: Timer?
     private var fallTimer: Timer?
 
     init?(model: AppModel) {
@@ -203,14 +245,7 @@ final class PetController {
         if lib.isQ {
             let r = Roamer(window: window, stage: stage)
             r.gravity = PetPrefs.fallToGround
-            r.mayStepAside = { [weak self] in
-                guard let self else { return false }
-                return self.isShown && !self.quiet && !self.sleeping && !self.dragging && !self.fileHover
-                    && !self.chat.isOpen && !self.menuOpen && !self.thinking && !self.bodyBusy
-                    && !self.bubble.isVisible && !self.confirm.isVisible && !self.remindCard.isVisible
-                    && self.model.busy == .none && Date() >= self.transientUntil
-                    && Date().timeIntervalSince(self.lastTouch) > 10
-            }
+            stage.onCrowded = { [weak self] side in self?.makeRoom(on: side) }
             r.onMove = { [weak self] in
                 guard let self = self else { return }
                 self.bubble.follow(headTop: self.headOnScreen, screen: self.screen)
@@ -224,13 +259,20 @@ final class PetController {
             roamer = r
             r.settle()
         }
-        stage.hop()
-        transientUntil = Date().addingTimeInterval(3)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.1) { [weak self] in self?.refresh() }
+        updateFocusTimer()
+        if lib.isQ, window.pin?.edge != nil {
+            refresh()
+        } else {
+            stage.hop()
+            transientUntil = Date().addingTimeInterval(3)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.1) { [weak self] in self?.refresh() }
+        }
     }
 
     func teardown() {
-        [lifeTimer, walkTimer, forageTimer, eatTimer, fallTimer, agendaTimer].forEach { $0?.invalidate() }
+        menuPanel?.dismiss()
+        [lifeTimer, walkTimer, forageTimer, fallTimer, agendaTimer, focusTimer].forEach { $0?.invalidate() }
+        localResponse?.cancel()
         stopClickThrough()
         cancelConversation()
         mouthTimer?.invalidate()
@@ -238,7 +280,7 @@ final class PetController {
         remindCard.dismiss()
         roamer?.shutdown()
         roamer = nil
-        [pendingClick, longPress, meltWork, dwellWork, thoughtHoverWork, mindPumpWork].forEach { $0?.cancel() }
+        [pendingClick, longPress, meltWork, dwellWork, dropCue, cardDismissWork, mindPumpWork].forEach { $0?.cancel() }
         bodyQueue.removeAll()
         notes.clear()
         chat.onClose = nil
@@ -253,21 +295,32 @@ final class PetController {
     }
 
     private func wire() {
+        bubble.spriteBottom = { [weak self] in self?.spriteOnScreen.minY ?? 0 }
         stage.onMouseDown = { [weak self] e in self?.mouseDown(e) }
         stage.onMouseDragged = { [weak self] e in self?.mouseDragged(e) }
         stage.onMouseUp = { [weak self] e in self?.mouseUp(e) }
-        stage.onRightClick = { [weak self] e in self?.showMenu(e) }
+        stage.onRightClick = { [weak self] event in self?.showMenu(event) }
+        stage.onClearMargin = { [weak self] in
+            // Respond to local entry before the next polling interval.
+            // Recheck the live location so an old move cannot disarm a press.
+            guard let self,self.window.isVisible,!self.window.ignoresMouseEvents,
+                  !self.menuOpen,!self.pointerDown,!self.dragging else{return}
+            let mouse=NSEvent.mouseLocation
+            guard self.window.frame.contains(mouse),!self.takesPointer(at:mouse) else{return}
+            self.setMousePassthrough(true,at:mouse)
+        }
+        stage.onChat = { [weak self] in self?.openChat() }
         stage.onHover = { [weak self] on in self?.hover(on) }
         stage.onCircles = { [weak self] in
             guard let self, self.isShown, !self.quiet, !self.sleeping, !self.dragging, !self.fileHover,
                   !self.chat.isOpen, !self.menuOpen, !self.thinking, !self.bodyBusy, !self.confirm.isVisible,
                   !self.remindCard.isVisible, !self.transcribing, !Ears.shared.listening, self.model.canAct,
+                  self.courtesy == nil, !self.waitingForHand, self.roamer?.moving != true,
                   Date().timeIntervalSince(self.lastOrbit) > 15 else { return }
             self.lastOrbit = Date()
             self.dizzyFromCircles()
         }
         stage.onBadgeClick = { [weak self] in self?.thoughtClicked() }
-        stage.onThoughtHover = { [weak self] on in self?.thoughtHover(on) }
         stage.onFileDrag = { [weak self] on in self?.fileDrag(on) }
         stage.onFilesDropped = { [weak self] urls in self?.model.feed(urls) }
         stage.onLinkDropped = { [weak self] url in self?.readLink(url) }
@@ -277,7 +330,26 @@ final class PetController {
         }
         Mouth.shared.onSpeaking = { [weak self] on in self?.mouthMoving(on) }
         bubble.onChar = { [weak self] ch in self?.voiced(ch) }
+        chat.onBrain={ [weak self] in self?.model.onCoachBrain?() }
         chat.onSend = { [weak self] text in self?.heard(text) }
+        chat.onDetail = { [weak self] route in
+            guard let model = self?.model else { return }
+            switch route {
+            case .goal: model.onGoal?(nil,false)
+            case .care:
+                model.onShowCare?()
+            case .inspection: model.onShowReview?()
+            case .stomach: model.onOpenStomach?()
+            case .observation(let q): model.showObservation(q)
+            case .review(let filter):
+                if let plan=model.care.plan,plan.valid(at:Date()),model.canAct,
+                   filter.ids.isSubset(of:Set(plan.report.stored.map(\.id))) {
+                    model.onCareDetail?(.priority,filter)
+                } else if model.canAct {
+                    model.onCare?(CareRequest(goal:.explore,readOnly:true,question:.deeperStored),true)
+                } else { model.onShowCare?() }
+            }
+        }
         chat.onClose = { [weak self] in self?.chatClosed() }
     }
 
@@ -299,23 +371,34 @@ final class PetController {
     private func stopClickThrough() {
         clickThroughTimer?.invalidate()
         clickThroughTimer = nil
+        pointerSample = nil
+        wave = PointerWave()
+        returnFromCourtesy()
         stage.releasePointer()
         window.ignoresMouseEvents = true
     }
 
-    private func updateClickThrough() {
-        if pointerDown, NSEvent.pressedMouseButtons == 0 { pointerDown = false }
-        let mouse = NSEvent.mouseLocation
-        var interactive = false
-        if window.isVisible {
-            if dragging || pointerDown {
-                interactive = true
-            } else if window.frame.contains(mouse) {
-                let point = stage.convert(window.convertPoint(fromScreen: mouse), from: nil)
-                interactive = stage.acceptsPointer(point)
-            }
+    private func takesPointer(at mouse: CGPoint) -> Bool {
+        guard window.frame.contains(mouse) else {return false}
+        return stage.acceptsPointer(stage.convert(window.convertPoint(fromScreen:mouse),from:nil))
+    }
+
+    func updateClickThrough(at mouse: CGPoint = NSEvent.mouseLocation, now: TimeInterval = CACurrentMediaTime()) {
+        if menuOpen {
+            menuPanel?.samplePointer(mouse)
+            return
         }
-        let ignore = !interactive
+        if pointerDown, NSEvent.pressedMouseButtons == 0 { pointerDown = false }
+        let held=dragging || pointerDown
+        if held{pointerSample=nil}
+        let moving=window.isVisible && !held && updateCourtesy(at:mouse,now:now)
+        let interactive=PetWindow.receivesPointer(visible:window.isVisible,held:held,moving:moving,
+                                                  in:window.frame,at:mouse,hit:takesPointer(at:mouse))
+        if interactive && !held && !window.frame.contains(mouse){stage.releasePointer()}
+        setMousePassthrough(!interactive,at:mouse)
+    }
+
+    private func setMousePassthrough(_ ignore:Bool,at mouse:CGPoint){
         if window.ignoresMouseEvents != ignore {
             if ignore {
                 stage.releasePointer()
@@ -325,18 +408,181 @@ final class PetController {
         }
     }
 
+    private var holdingPosition: Bool {
+        dragging || pointerDown || fileHover || menuOpen || waitingForHand || chat.isOpen ||
+            confirm.isVisible || remindCard.isVisible || Ears.shared.listening || transcribing ||
+            NSEvent.pressedMouseButtons != 0 ||
+            !NSEvent.modifierFlags.intersection([.shift, .option, .command, .control]).isEmpty
+    }
+
+    private var canStepAside: Bool {
+        !sleeping && roamer?.hanging != true && roamer?.sitting != true && roamer?.chosenSeat != true &&
+        !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    private var mayMoveAside: Bool {
+        isShown && makeWay && canStepAside && courtesy == nil && !holdingPosition && !falling && !bodyBusy &&
+            roamer?.moving != true && roamer?.edge == nil && !stage.waking && walkTimer?.isValid != true &&
+            CACurrentMediaTime() >= allowCourtesyAfter
+    }
+
+    // Activity next to a shoulder and fast approaches use one temporary
+    // route. Neither gesture changes the place the user chose for her.
+    private func makeRoom(on side: CGFloat) {
+        let now = CACurrentMediaTime()
+        guard mayMoveAside, now - lastRoom > 45, !isPinned, !quiet, !sleeping, !thinking,
+              !bubble.isVisible, model.canAct, Date() >= transientUntil,
+              Date().timeIntervalSince(lastTouch) > 10 else { return }
+        let body = spriteOnScreen
+        guard let move = route(for: body, avoiding: NSEvent.mouseLocation), move.dx * side < 0 else { return }
+        lastRoom = now
+        moveAside(body: body, offset: move, now: now)
+    }
+
+    private func route(for body: CGRect, avoiding mouse: CGPoint, velocity: CGVector = .zero) -> CGVector? {
+        guard var area = screen?.visibleFrame else { return nil }
+        if let p = roamer?.platform, !p.isGround {
+            // Stay on this visible segment, even if a different window lies beyond it.
+            area = area.intersection(CGRect(x: p.x0 + 10 - body.width / 2, y: area.minY,
+                                            width: p.width - 20 + body.width, height: area.height))
+        }
+        return PointerApproach.offset(body: body, area: area, pin: isQ ? window.pin : nil,
+                                      avoiding: mouse, velocity: velocity)
+    }
+
+    // Only a real sidestep borrows the hit area. Once she stops, every
+    // visible part of her is available to click and drag again.
+    private func updateCourtesy(at mouse: CGPoint, now: TimeInterval) -> Bool {
+        let previous = pointerSample
+        pointerSample = (mouse, now)
+        if var move = courtesy {
+            if roamer?.moving == true {
+                // Her supporting window went away. Gravity owns the position.
+                returnFromCourtesy(keepPosition: true)
+                return false
+            }
+            if !canStepAside || move.offset.dx == 0 || NSEvent.modifierFlags.contains(.shift) {
+                returnFromCourtesy()
+                return false
+            }
+            if let r = roamer, r.platform != nil {
+                // The window may be travelling under her. Follow the support
+                // without persisting our displacement or accumulating rounding.
+                move.body.origin.x = r.pos.x - move.body.width / 2
+                move.body.origin.y = r.pos.y - stage.support() + PetStage.footPad
+                move.origin = CGPoint(x: r.pos.x - window.frame.width / 2, y: r.pos.y - stage.support())
+            }
+            let previousProgress = move.progress
+            guard let step = move.frame(at: now, mouse: mouse, busy: holdingPosition,
+                                        reduced: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) else {
+                returnFromCourtesy()
+                return false
+            }
+            courtesy = move
+            let dx = step.point.x - move.origin.x
+            if move.retract {
+                if stage.state == "peek" && (step.moving || move.progress != previousProgress) { stage.retreatBehindEdge(dx) }
+            } else if move.offset.dx != 0 {
+                if step.moving && window.pin?.edge != .top && !sleeping {
+                    let gait = move.returning ? "walk" : "run"
+                    let right = (move.offset.dx > 0) != move.returning
+                    let changed = stage.state != gait || stage.facingRight != right
+                    stage.play(gait)
+                    stage.face(right:right)
+                    if changed { stage.collectStride(goingRight:right) }
+                } else if !step.moving && (stage.state == "walk" || stage.state == "run") {
+                    refresh()
+                    stage.bounce(strength:0.24)
+                }
+                if let r = roamer, r.platform != nil {
+                    if r.courtesyX == dx { return step.moving }
+                    r.courtesyX = dx
+                    r.replace()
+                } else if window.frame.origin != step.point {
+                    window.setFrameOrigin(step.point)
+                }
+                if step.moving { bubble.follow(headTop: headOnScreen, screen: screen) }
+            }
+            return step.moving
+        }
+        guard let previous, mouse != previous.0 else { return false }
+        // Reuse the local click-through samples. Her gaze timer slows down
+        // when she is idle, and edge poses do not run it at all.
+        let body = spriteOnScreen
+        if isQ, !sleeping, !dragging, !pointerDown, NSEvent.pressedMouseButtons == 0,
+           !stage.savesEnergy, roamer?.moving != true {
+            let dy = stage.state == "hang" ? body.maxY - mouse.y : mouse.y - body.minY
+            let point = CGPoint(x: (mouse.x - body.midX) / body.width, y: dy / body.height)
+            if wave.sample(point, at: now) { waveBack() }
+        } else { wave = PointerWave() }
+        guard mayMoveAside else { return false }
+        guard let approach = PointerApproach(from: previous.0, to: mouse, elapsed: now - previous.1, body: body),
+              approach.canYield(onPet:takesPointer(at:mouse) || takesPointer(at:previous.0),size:body.width) else {return false}
+        let origin = window.frame.origin
+        let targets = approach.targets { [stage] point in
+            let local = CGPoint(x: point.x - origin.x, y: point.y - origin.y)
+            return stage.bounds.contains(local) && !stage.badgeRect.contains(local) && stage.isOnCharacter(local)
+        }
+        controls.lookAhead(approach, targets: targets, now: now) { [weak self] in
+            guard let self, self.mayMoveAside, self.window.frame.origin == origin,
+                  let current = self.pointerSample?.0, !self.takesPointer(at:current),
+                  approach.stillApproaching(current, body:body),
+                  let offset = self.route(for:body,avoiding:current,velocity:approach.velocity) else {return}
+            self.moveAside(body:body,offset:offset,now:CACurrentMediaTime())
+        }
+        return courtesy != nil
+    }
+
+    private func moveAside(body: CGRect, offset: CGVector, now: TimeInterval) {
+        // A short shelf, a nap, a chosen seat or Reduce Motion must never
+        // leave her transparent or turn the entire pet into a click-through.
+        guard canStepAside, offset.dx.isFinite, abs(offset.dx) >= 1 else {return}
+        dwellWork?.cancel()
+        wave = PointerWave()
+        stage.releasePointer()
+        window.ignoresMouseEvents = true
+        let side = isQ && (window.pin?.edge == .left || window.pin?.edge == .right)
+        transientUntil = .distantPast
+        if side { stage.play("peek") }
+        if isQ && window.pin?.edge == .top { stage.play("hang") }
+        courtesy = CourtesyMove(origin:window.frame.origin,body:body,offset:offset,start:now,
+                                blockedUntil:now+1.1,retract:side)
+    }
+
+    private func returnFromCourtesy(keepPosition: Bool = false) {
+        guard let move = courtesy else { return }
+        courtesy = nil
+        window.alphaValue = 1
+        allowCourtesyAfter = CACurrentMediaTime() + 0.65
+        if move.retract { stage.retreatBehindEdge(0) }
+        roamer?.courtesyX = 0
+        guard !keepPosition else { return }
+        if let r = roamer, r.platform != nil {
+            r.replace()
+        } else if roamer?.moving != true {
+            window.setFrameOrigin(move.origin)
+            roamer?.sync()
+        }
+        refresh()
+        bubble.follow(headTop: headOnScreen, screen: screen)
+    }
+
     // MARK: - showing
 
     func show() {
+        restorePin()
         window.orderFrontRegardless()
         startClickThrough()
         Voice.shared.visible = true
-        quiet = presence.frontIsFullscreen || inEvent
+        systemQuiet = presence.frontIsFullscreen || inEvent
         syncPresence()
         agendaTick()
     }
 
     func hide() {
+        workspace=nil
+        menuPanel?.dismiss()
+        endPlay()
         stopClickThrough()
         window.orderOut(nil)
         Voice.shared.visible = false
@@ -369,6 +615,11 @@ final class PetController {
 
     private func placeInitially() {
         let d = UserDefaults.standard
+        if let data = d.data(forKey: "petAnchor"), let pin = try? JSONDecoder().decode(PetAnchor.self, from: data) {
+            window.pin = pin
+            restorePin()
+            return
+        }
         if d.object(forKey: "petX") != nil {
             let p = NSPoint(x: d.double(forKey: "petX"), y: d.double(forKey: "petY"))
             if let sc = NSScreen.screens.first(where: { $0.frame.insetBy(dx: -40, dy: -40).contains(p) }) {
@@ -383,19 +634,77 @@ final class PetController {
     }
 
     private func savePosition() {
+        guard courtesy == nil else { return }
         UserDefaults.standard.set(window.frame.origin.x, forKey: "petX")
         UserDefaults.standard.set(window.frame.origin.y, forKey: "petY")
     }
 
-    private var headOnScreen: NSPoint { window.convertPoint(toScreen: stage.convert(stage.headTop, to: nil)) }
+    func restorePin() {
+        returnFromCourtesy()
+        guard let pin = window.pin, !dragging,
+              let screen = NSScreen.screens.first(where: { $0.petDisplayID == pin.display }) ?? NSScreen.main else { return }
+        window.setFrameOrigin(pin.origin(in: screen.visibleFrame, sprite: stage.spriteRect))
+        stage.alignWithEdge(pin.edge)
+        roamer?.sync()
+        bubble.follow(headTop: headOnScreen, screen: screen)
+    }
+
+    @discardableResult
+    private func pinHere(edgesOnly: Bool) -> Bool {
+        let sprite = spriteOnScreen
+        let center = CGPoint(x: sprite.midX, y: sprite.midY)
+        guard let display = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? screen,
+              let pin = PetAnchor(sprite: sprite, area: display.visibleFrame, display: display.petDisplayID,
+                                  edgesOnly: edgesOnly) else { return false }
+        walkTimer?.invalidate()
+        fallTimer?.invalidate()
+        falling = false
+        roamer?.lift()
+        bodyToken += 1
+        bodyQueue.removeAll()
+        bodyBusy = false
+        window.pin = pin
+        restorePin()
+        savePosition()
+        transientUntil = .distantPast
+        refresh()
+        return true
+    }
+
+    func setPinned(_ on: Bool) {
+        guard on != isPinned, !dragging else { return }
+        if on {
+            returnFromCourtesy(keepPosition: true)
+            pinHere(edgesOnly: false)
+        } else {
+            returnFromCourtesy()
+            if roamer?.chosenSeat == true { roamer?.lift() }
+            window.pin = nil
+            stage.alignWithEdge(nil)
+            if let r = roamer {
+                r.gravity = PetPrefs.fallToGround
+                r.settle()
+            } else if PetPrefs.fallToGround {
+                fall()
+            }
+            savePosition()
+            refresh()
+        }
+    }
+
+    private var headOnScreen: NSPoint {
+        var top = stage.headTop
+        if isQ && stage.state != "peek" { top.y = max(top.y, stage.spriteRect.maxY) }
+        return window.convertPoint(toScreen: stage.convert(top, to: nil))
+    }
     private var spriteOnScreen: NSRect { window.convertToScreen(stage.convert(stage.spriteRect, to: nil)) }
 
     /// The status card, for a few seconds (from the menu).
     func showCard(seconds: TimeInterval = 6) {
         card.show(beside: spriteOnScreen, screen: screen)
-        thoughtHoverWork?.cancel()
+        cardDismissWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.card.hide() }
-        thoughtHoverWork = work
+        cardDismissWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
@@ -404,9 +713,11 @@ final class PetController {
     /// Says a line. A line wholly in （） is something she does or thinks: it
     /// shows as a thought cloud, without her voice. `force` interrupts an AI
     /// reply that is still arriving.
-    func say(_ text: String, seconds: TimeInterval? = nil, force: Bool = false, voice: Mouth.Level = .chatter) {
-        guard isShown, !text.isEmpty else { return }
+    func say(_ raw: String, seconds: TimeInterval? = nil, force: Bool = false, voice: Mouth.Level = .chatter) {
+        guard isShown, !raw.isEmpty else { return }
         if bubble.isStreaming && !force { return }
+        let text = Persona.wording(raw)
+        localResponse?.cancel()
         let thought = Persona.isThought(text)
         // Out loud (her own voice) when that is on and fits now; otherwise the blips.
         // Small talk does not cut off an answer or a reminder she is still saying.
@@ -428,7 +739,12 @@ final class PetController {
         var hold = seconds ?? min(9, max(2.6, 1.6 + Double(text.count) * 0.09))
         // The bubble stays while she is still saying it (about 4 characters a second).
         if spoken { hold = max(hold, 1.5 + Double(Mouth.speakable(text).count) * 0.25 / Mouth.speed) }
-        bubble.say(text, at: headOnScreen, screen: screen, seconds: hold, style: thought ? .thought : .speech)
+        if chat.displays(text) {
+            bubble.hide()
+            aloud=false
+        } else {
+            bubble.say(text, at: headOnScreen, screen: screen, seconds: hold, style: thought ? .thought : .speech)
+        }
         if !thought {
             talkAlong(text)
         }
@@ -507,8 +823,10 @@ final class PetController {
     func refresh() {
         syncPresence()
         updateThought()
-        guard !dragging, !falling, !fileHover, Date() >= transientUntil, roamer?.moving != true else { return }
+        guard !dragging, !falling, !fileHover, !stage.waking, Date() >= transientUntil, roamer?.moving != true else { return }
+        if let move = courtesy, move.progress < 1 && move.offset.dx != 0 { return }
         stage.play(baseState())
+        if bubble.isVisible { bubble.follow(headTop: headOnScreen, screen: screen) }
     }
 
     private func baseState() -> String {
@@ -516,13 +834,16 @@ final class PetController {
             if let e = r.edge { return e == .top ? "hang" : "peek" }
             switch model.busy {
             case .foraging: return "search"
-            case .eating: return eatingBowl
+            case .eating: return "search"
             case .none: break
             }
             if sleeping { return "sleep" }
+            if waitingForHand { return "idle" }
+            if let edge = window.pin?.edge { return edge == .top ? "hang" : "peek" }
+            if focusing { return "read" }
             if r.hanging { return "hang" }
             if chat.isOpen { return "listen" }
-            if r.sitting { return "sit" }
+            if r.sitting || r.chosenSeat { return "sit" }
             if let p = companyPose { return p }
             if life.mood < -35 { return "sulk" }
             if model.status?.mood == "starving" { return "hungry" }
@@ -531,7 +852,7 @@ final class PetController {
         }
         switch model.busy {
         case .foraging: return "walk"
-        case .eating: return "eat"
+        case .eating: return "idle"
         case .none: break
         }
         if sleeping { return "sleep" }
@@ -542,26 +863,34 @@ final class PetController {
         return "idle"
     }
 
-    /// The thought cloud by her head shows only when she is hungry: 🍚, she
-    /// would love some rice (click it to give her a bowl). Food waiting on the
-    /// menu is counted in the menu bar instead, so the cloud is not always there.
     private func updateThought(force: Bool = false) {
-        var e: String?
-        if !sleeping, !dragging, !chat.isOpen, model.busy == .none, model.status?.isHungry == true {
-            e = "🍚"
+        guard !Ears.shared.listening, !transcribing else { return }
+        guard !sleeping, !dragging, !fileHover, !chat.isOpen, model.busy == .none else {
+            thoughtShown = nil
+            stage.thought(nil)
+            return
         }
-        if force { stage.thought(nil) }
-        stage.thought(e)
-        thoughtShown = e
+        if !force, thoughtShown != nil { return }
+        thoughtShown = nil
+        if let prompt = model.hungerPrompt() {
+            stage.showMealPrompt(prompt)
+        } else {
+            stage.thought(nil)
+        }
     }
 
     // MARK: - mouse
 
     private func mouseDown(_ e: NSEvent) {
+        allowCourtesyAfter = CACurrentMediaTime() + 1.4
+        pendingClick?.cancel()
+        pendingClick = nil
         pointerDown = true
-        downMouse = NSEvent.mouseLocation
+        downMouse = window.convertPoint(toScreen: e.locationInWindow)
         downOrigin = window.frame.origin
         lastDrag = (downMouse, Date())
+        dropPause = DropPause()
+        dropCue?.cancel()
         fallTimer?.invalidate()
         falling = false
         longPressed = false
@@ -572,7 +901,8 @@ final class PetController {
         shakeTurns = []
         lastSignX = 0
         lastSignY = 0
-        if e.clickCount == 1, stage.downRegion == "head" {
+        if e.clickCount == 1, !sleeping, !e.modifierFlags.contains(.option) { stage.bounce(strength: 0.24) }
+        if e.clickCount == 1, stage.downRegion == "head", !waitingForHand, !e.modifierFlags.contains(.option) {
             // Holding the mouse on her head is a long head pat; holding on and on melts her.
             let work = DispatchWorkItem { [weak self] in
                 guard let self = self, !self.dragging else { return }
@@ -592,11 +922,15 @@ final class PetController {
     }
 
     private func mouseDragged(_ e: NSEvent) {
-        let now = NSEvent.mouseLocation
+        let now = window.convertPoint(toScreen: e.locationInWindow)
         let dx = now.x - downMouse.x, dy = now.y - downMouse.y
         if !dragging {
             guard hypot(dx, dy) > 3 else { return }
             dragging = true
+            returnFromCourtesy(keepPosition: true)
+            endPlay()
+            longPressed = false
+            window.pin = nil
             pendingClick?.cancel()
             longPress?.cancel()
             meltWork?.cancel()
@@ -611,6 +945,17 @@ final class PetController {
             if Int.random(in: 0..<100) < 30 { say(Persona.line("drag"), seconds: 1.8) }
         }
         window.setFrameOrigin(NSPoint(x: downOrigin.x + dx, y: downOrigin.y + dy))
+        if dropPause.moved(to: now, at: CACurrentMediaTime()) {
+            dropCue?.cancel()
+            let cue = DispatchWorkItem { [weak self] in
+                guard let self, self.dragging, self.dropPause.ready(at: CACurrentMediaTime()),
+                      !self.shaken, NSEvent.pressedMouseButtons & 1 == 1 else { return }
+                self.stage.bounce(strength: 0.45)
+                if !self.stage.savesEnergy { self.stage.hearts(1) }
+            }
+            dropCue = cue
+            DispatchQueue.main.asyncAfter(deadline: .now() + DropPause.delay, execute: cue)
+        }
         let t = Date()
         let dt = max(0.008, t.timeIntervalSince(lastDrag.time))
         let vx = (now.x - lastDrag.point.x) / CGFloat(dt)
@@ -644,6 +989,7 @@ final class PetController {
 
     private func mouseUp(_ e: NSEvent) {
         pointerDown = false
+        dropCue?.cancel()
         longPress?.cancel()
         meltWork?.cancel()
         if longPressed {
@@ -652,18 +998,50 @@ final class PetController {
         }
         if dragging {
             dragging = false
+            allowCourtesyAfter = CACurrentMediaTime() + 1.5
             leanAngle = 0
             stage.unlean()
+            if pinHere(edgesOnly: true) {
+                roamer?.rememberSpot()
+                noteEvent("主人把我固定在屏幕边上")
+                if window.pin?.edge == nil || !isQ {
+                    perform("nod", seconds: 1.4, sprite: "happy")
+                } else {
+                    stage.bounce(strength: 0.24)
+                }
+                return
+            }
+            transientUntil = .distantPast
+            let release = window.convertPoint(toScreen: e.locationInWindow)
+            let now = CACurrentMediaTime()
+            dropPause.moved(to: release, at: now)
+            let exact = e.modifierFlags.contains(.shift) || !PetPrefs.fallToGround
+            roamer?.gravity = PetPrefs.fallToGround
+            if !exact, !shaken, roamer?.sitIfNearWindow() == true {
+                stage.bounce(strength: 0.25)
+                roamer?.rememberSpot()
+                noteEvent("主人把我放在窗口上沿坐着")
+                return
+            }
+            if (exact || (!shaken && dropPause.ready(at: now))), pinHere(edgesOnly: false) {
+                roamer?.rememberSpot()
+                noteEvent("主人给我挑了一个位置")
+                stage.bounce(strength: 0.32)
+                return
+            }
             if let r = roamer {
-                r.gravity = PetPrefs.fallToGround
                 r.drop()
-                if !r.gravity { land(strength: 0.6) }
+                if !r.gravity { land(strength: 0.6); refresh() }
                 return
             }
             if PetPrefs.fallToGround { fall() } else { land(strength: 0.6) }
             return
         }
-        if (Mouth.shared.speaking || followUpDue || transcribing), e.clickCount == 1 {
+        if e.modifierFlags.contains(.option) {
+            openChat()
+            return
+        }
+        if (Mouth.shared.speaking || followUpDue || transcribing), e.clickCount == 1, !waitingForHand {
             // She is talking out loud: a click stops her (a double-click then listens to you).
             cancelConversation()
             pendingClick?.cancel()
@@ -693,19 +1071,67 @@ final class PetController {
             return
         }
         let region = stage.downRegion
-        let work = DispatchWorkItem { [weak self] in self?.touch(region) }
+        let playing = waitingForHand
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, playing == self.waitingForHand else { return }
+            self.pendingClick = nil
+            self.touch(region)
+        }
         pendingClick = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + NSEvent.doubleClickInterval, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + min(0.22, NSEvent.doubleClickInterval), execute: work)
     }
 
-    private func showMenu(_ e: NSEvent) {
+    private func showMenu(_ e: NSEvent?) {
+        guard !menuOpen, let menu = menuProvider?() else { return }
+        let point: NSPoint
+        if let e {
+            point = e.window?.convertPoint(toScreen: e.locationInWindow) ?? NSEvent.mouseLocation
+        } else {
+            let sprite = spriteOnScreen
+            point = NSPoint(x: sprite.midX, y: sprite.midY)
+        }
+        let display = NSScreen.screens.first { $0.frame.contains(point) } ?? screen
+        guard let visible = display?.visibleFrame, visible.width > 100, visible.height > 80 else {
+            menu.popUp(positioning: nil, at: point, in: nil)
+            return
+        }
+        pendingClick?.cancel()
+        pendingClick = nil
         dwellWork?.cancel()
         card.panel.orderOut(nil)
-        guard let menu = menuProvider?() else { return }
         menuOpen = true
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKey()
-        NSMenu.popUpContextMenu(menu, with: e, for: stage)
+        let panel = PetMenuPanel(menu:menu,visible:visible,near:point) { [weak self] in
+            guard let self else { return }
+            self.menuPanel = nil
+            self.menuOpen = false
+            self.pointerSample = nil
+            self.updateClickThrough()
+        }
+        menuPanel = panel
+        NSApp.activate(ignoringOtherApps:true)
+        panel.present()
+    }
+
+    /// A quiet greeting, with a different answer to a second wave.
+    private func waveBack() {
+        let now = CACurrentMediaTime()
+        let elapsed = now - lastWave
+        guard elapsed > 1.25, isShown, !quiet, !sleeping, !holdingPosition, !falling,
+              !thinking, !bodyBusy, !bubble.isVisible, courtesy == nil, roamer?.moving != true,
+              model.canAct, !stage.savesEnergy, !stage.waking else { return }
+        lastWave = now
+        allowCourtesyAfter = now + 1.25
+        let answer = greeting.respond(at: now)
+        let repeatWave = answer != .wave
+        if stage.state == "peek" { stage.peekCloser() }
+        else if stage.state == "hang" { stage.swing() }
+        else if roamer?.chosenSeat == true { stage.bounce(strength: 0.65) }
+        else {
+            perform(answer.rawValue, seconds:1.65, sprite:"welcome")
+            if answer == .wave { highFiveUntil = now + 1.75 }
+        }
+        if answer == .clap { stage.crumbs(4,symbols:["✨"]) }
+        else if repeatWave || roamer?.chosenSeat == true { stage.hearts(repeatWave ? 4 : 1) }
     }
 
     /// Resting the mouse on her for a while: she notices you staring.
@@ -713,14 +1139,18 @@ final class PetController {
         dwellWork?.cancel()
         guard on else { return }
         let work = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
+            guard let self, self.courtesy == nil, !self.holdingPosition, !self.sleeping, !self.quiet else { return }
             // Peeking from a side and you come close: she ducks back, then peeks again.
             if let r = self.roamer, let e = r.edge {
                 if e != .top, !self.dragging, NSEvent.pressedMouseButtons == 0 { r.duck() }
                 return
             }
-            guard !self.sleeping, !self.dragging, !self.falling, !self.menuOpen, !self.chat.isOpen,
-                  NSEvent.pressedMouseButtons == 0, Date() >= self.transientUntil,
+            if self.window.pin?.edge != nil {
+                if self.window.pin?.edge == .top { self.stage.swing() }
+                else { self.stage.peekCloser() }
+                return
+            }
+            guard !self.falling, Date() >= self.transientUntil,
                   Date().timeIntervalSince(self.lastShy) > 90 else { return }
             self.lastShy = Date()
             self.perform("shy", seconds: 2.6, sprite: "joy")
@@ -730,35 +1160,26 @@ final class PetController {
             }
         }
         dwellWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + (roamer?.edge == nil ? 2.6 : 0.6), execute: work)
-    }
-
-    private func thoughtHover(_ on: Bool) {
-        thoughtHoverWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            if on, !self.dragging, !self.menuOpen {
-                self.card.show(beside: self.spriteOnScreen, screen: self.screen)
-            } else if !on {
-                self.card.hide()
-            }
-        }
-        thoughtHoverWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + (on ? 0.35 : 0.25), execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (roamer?.edge == nil && window.pin?.edge == nil ? 2.6 : 0.6), execute: work)
     }
 
     private func thoughtClicked() {
-        card.hide()
         noteTouch()
-        if thoughtShown == "🍚" {
-            model.treat("rice")
-        } else {
-            updateThought(force: true) // a passing thought: clicked away
+        guard stage.mealPrompt != nil else {
+            updateThought(force: true)
+            return
         }
+        // A review can expire while the pointer is down. Let the new action
+        // appear first, so a tap on the old menu never starts a fresh scan.
+        guard stage.mealPrompt == model.hungerPrompt() else { updateThought(); return }
+        card.hide()
+        // A click can only review the recommended list or start a read-only scan.
+        onOpenMenu?(.recommended, true)
     }
 
     private func fileDrag(_ on: Bool) {
         fileHover = on
+        updateThought()
         if on {
             if sleeping { wakeUp() }
             noteTouch()
@@ -788,6 +1209,7 @@ final class PetController {
     // MARK: - falling and landing
 
     private func fall() {
+        guard !isPinned else { return }
         guard let vf = screen?.visibleFrame else { land(strength: 0.6); return }
         groundY = vf.minY - PetStage.footPad + 3
         var f = window.frame
@@ -995,7 +1417,7 @@ final class PetController {
         guard AgendaPrefs.enabled, Agenda.shared.access == .granted else {
             if current != nil {
                 current = nil
-                quiet = presence.frontIsFullscreen
+                systemQuiet = presence.frontIsFullscreen
                 refresh()
             }
             agendaRequest = nil
@@ -1032,7 +1454,7 @@ final class PetController {
         if current?.key != on?.key {
             let was = current
             current = on
-            quiet = presence.frontIsFullscreen || inEvent
+            systemQuiet = presence.frontIsFullscreen || inEvent
             if quiet && (followUpListening || followUpDue) { cancelConversation() }
             if let w = was, w.end <= now.addingTimeInterval(60), told[w.key + "|done"] == nil {
                 mark(w.key + "|done")
@@ -1267,7 +1689,7 @@ final class PetController {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd HH:mm"
-        guard mindRun == .chat, AgendaPrefs.enabled, Agenda.shared.access == .granted,
+        guard let turn=b.turn,turn.fresh,let key=activeWorkKey,mindRun == .chat, AgendaPrefs.enabled, Agenda.shared.access == .granted,
               let proposal = try? JSONDecoder().decode(EventProposal.self, from: data),
               let start = f.date(from: proposal.start), f.string(from: start) == proposal.start,
               !proposal.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -1291,7 +1713,11 @@ final class PetController {
                     yes: "记上", no: "算了") { [weak self] yes in
             guard let self = self else { return }
             var saved: String?
-            if yes, AgendaPrefs.enabled, self.mindRun == .chat, self.isShown, b.status == .busy,
+            guard self.brain===b,b.turn===turn,turn.fresh,self.activeWorkKey==key,!self.mindAborting else{
+                return b.answerConfirm(id:id,yes:false)
+            }
+            if yes,self.confirm.tapped,AgendaPrefs.enabled,Agenda.shared.access == .granted,
+               self.mindRun == .chat,self.isShown,b.status == .busy,
                Agenda.shared.calendarForNew?.calendarIdentifier == calendar.calendarIdentifier {
                 saved = Agenda.shared.add(title: ev.title, start: ev.start, end: ev.end, place: ev.place)
             }
@@ -1313,6 +1739,7 @@ final class PetController {
     /// Invalidate permission prompts, pending transcripts and scheduled follow-ups together.
     func cancelConversation() {
         voiceEpoch += 1
+        if activeWorkKey?.hasPrefix("voice-")==true {activeWorkKey=nil;workspace=nil}
         mindQueue.removeAll { $0.key.hasPrefix("voice-") }
         let recording = Ears.shared.listening || transcribing
         voiceTalk = false
@@ -1384,6 +1811,15 @@ final class PetController {
         }
     }
 
+    private func continueVoice(afterReply: Bool) {
+        guard voiceTalk, afterReply, Self.followUpOn, SFX.on, Mouth.mode != .off, !quiet, followUps < 8 else {
+            voiceTalk = false
+            return
+        }
+        followUpDue = true
+        if !Mouth.shared.speaking { scheduleFollowUp(after: 0.6) }
+    }
+
     private func startFollowUp() {
         guard followUpDue else { return }
         followUpDue = false
@@ -1432,7 +1868,8 @@ final class PetController {
             self.transcribing = false
             self.transientUntil = .distantPast
             let t = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if follow, t.filter({ $0.isLetter }).count < 2 {
+            if follow, t.filter({ $0.isLetter }).count < 2, Date() >= self.offeredHugUntil,
+               !(self.waitingForHand && CompanionRequest.parse(t) == .hand(.paper)) {
                 // A cough or a noise after her answer, not words: let it go.
                 self.voiceTalk = false
                 self.refresh()
@@ -1456,9 +1893,19 @@ final class PetController {
         }
     }
 
+    private func downloadProgress(_ model:String)->(Double)->Void {
+        var shown=0
+        return { [weak self] fraction in
+            let next=Int(fraction*100)/25*25
+            guard next>shown, next<100 else{return}
+            shown=next
+            self?.say("\(model)下载了 \(shown)%…",seconds:2.5)
+        }
+    }
+
     /// The first time: her ears (the speech model) are downloaded, if you say so.
     private func offerEars() {
-        if Ears.shared.downloading {
+        if Ears.shared.installer.downloading {
             say("耳朵还在下载呢，等一下下～", seconds: 3, force: true)
             return
         }
@@ -1472,13 +1919,7 @@ final class PetController {
             }
             self.say("好，我去把耳朵装上～（要下几分钟）", seconds: 4, force: true)
             self.noteEvent("开始下载听写模型（耳朵）")
-            var shown = 0
-            Ears.shared.download(progress: { [weak self] p in
-                let pct = Int(p * 100)
-                guard pct >= shown + 25, pct < 100 else { return }
-                shown = pct / 25 * 25
-                self?.say("耳朵下载了 \(shown)%…", seconds: 2.5)
-            }, done: { [weak self] ok in
+            Ears.shared.installer.download(progress: downloadProgress("耳朵"), done: { [weak self] ok in
                 guard let self = self else { return }
                 if ok {
                     self.stage.hop()
@@ -1497,6 +1938,27 @@ final class PetController {
     func touch(_ region: String) {
         if sleeping { wakeByTouch(); return }
         noteTouch()
+        if waitingForHand, bubble.onLineEnd != nil {
+            cancelConversation()
+            handle(.hand(region == "head" ? .rock : region == "tail" ? .paper : .scissors))
+            return
+        }
+        if region == "body", stage.state == "wave", CACurrentMediaTime() <= highFiveUntil, !chat.isOpen, !quiet {
+            highFiveUntil = -Double.infinity
+            perform("clap",seconds:1.45,sprite:"joy")
+            stage.crumbs(5,symbols:["✨"])
+            stage.bounce(strength:0.4)
+            return
+        }
+        if region == "head", Date() < offeredHugUntil {
+            handle(.gesture(.hug))
+            return
+        }
+        if let edge = window.pin?.edge, !chat.isOpen, isQ, (stage.state == "hang" || stage.state == "peek"), region == "body" {
+            if edge == .top { stage.swing() } else { stage.peekCloser() }
+            stage.hearts(2)
+            return
+        }
         if let r = roamer, let e = r.edge {
             edgeTouched(r, e)
             return
@@ -1522,9 +1984,15 @@ final class PetController {
 
     private func pat() {
         roamer?.standUp()
-        // Before she knows you well, she sometimes pretends not to like it.
-        let tsun = life.tier == 0 && Int.random(in: 0..<10) < 4
-        transient(isQ ? (tsun ? "pout" : "headpat") : "joy", seconds: 2.2)
+        // Her response grows with a short series of pats.
+        let response: String
+        switch pats.count {
+        case 1: response = "headpat"
+        case 2: response = "shy"
+        case 3: response = "love"
+        default: response = "tickle"
+        }
+        transient(isQ ? response : "joy", seconds: 2.2)
         stage.hearts(pats.count >= 3 ? 6 : 3)
         Voice.shared.sound("kyu")
         life.feel(6)
@@ -1586,18 +2054,11 @@ final class PetController {
         }
     }
 
-    /// Her strawberry parfait. Hungry, she sneaks a spoonful (a real treat).
+    /// The parfait on her desk is a prop. Poking it never feeds her.
     private func parfait() {
-        if model.status?.isHungry == true, model.busy == .none {
-            nextTreatLine = Persona.line("poke.parfait.hungry")
-            model.treat("parfait")
-            return
-        }
         perform("pout", seconds: 2.4)
         Voice.shared.sound("hmph")
-        react("parfait", "主人戳了戳你桌上的草莓巴菲") {
-            say(Persona.line("poke.parfait"), seconds: 3)
-        }
+        say(Persona.line(model.status?.isHungry == true ? "poke.parfait.hungry" : "poke.parfait"), seconds: 3)
     }
 
     /// The undo, pencil and eraser icons on her desk mat.
@@ -1665,7 +2126,7 @@ final class PetController {
 
     private func noteTouch() {
         lastTouch = Date()
-        quiet = presence.frontIsFullscreen || inEvent
+        systemQuiet = presence.frontIsFullscreen || inEvent
     }
 
     // MARK: - sleeping
@@ -1691,7 +2152,7 @@ final class PetController {
         updateThought()
         switch reason {
         case "night": noteEvent("夜深了，睡着了")
-        case "away": noteEvent("主人不在，趴在桌上睡着了")
+        case "away": noteEvent("主人不在，蜷着睡着了")
         default: noteEvent("困得睡着了")
         }
     }
@@ -1711,17 +2172,24 @@ final class PetController {
     }
 
     /// Wakes up; `line` is what she says once her eyes are open.
-    private func wakeUp(line key: String? = nil) {
+    private func wakeUp(line key: String? = nil, then: (() -> Void)? = nil) {
         guard sleeping else { return }
         sleeping = false
         syncPresence()
         sleepReason = ""
-        stage.play("wake", restart: true) { [weak self] in self?.refresh() }
-        transientUntil = Date().addingTimeInterval(1.4)
+        transientUntil = .distantPast
+        stage.play("wake", restart: true) { [weak self] in
+            guard let self, !self.sleeping else { return }
+            self.refresh()
+            if self.isShown && !self.dragging { then?() }
+        }
         Voice.shared.sound("yawn")
         updateThought()
         if let k = key {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in self?.say(Persona.line(k), seconds: 3) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+                guard let self, self.stage.waking else { return }
+                self.say(Persona.line(k), seconds: 3)
+            }
         }
     }
 
@@ -1739,9 +2207,10 @@ final class PetController {
         }
         noteTouch()
         if mindTakes(.touch) {
-            wakeUp()
             let night = presence.isNight ? "，现在是半夜" : ""
-            mindAsk(MindEvent(key: "wake", text: "你在睡觉（睡了 \(Fmt.duration(slept))），被主人戳醒了\(night)", kind: .touch))
+            wakeUp { [weak self] in
+                self?.mindAsk(MindEvent(key: "wake", text: "你在睡觉（睡了 \(Fmt.duration(slept))），被主人戳醒了\(night)", kind: .touch))
+            }
             return
         }
         wakeUp(line: key)
@@ -1768,7 +2237,7 @@ final class PetController {
         if Int(now.timeIntervalSince1970) % 60 < 10 { life.save() }
         guard isShown else { return }
         let idle = presence.idle
-        quiet = presence.frontIsFullscreen || inEvent
+        systemQuiet = presence.frontIsFullscreen || inEvent
         syncPresence()
         if quiet && (followUpListening || followUpDue) { cancelConversation() }
         let returned = presence.sampleReturn(threshold: 20 * 60) ?? (gap > 20 * 60 ? gap : nil)
@@ -1782,8 +2251,9 @@ final class PetController {
             chat.setWaiting(false)
             brain?.abort()
         }
+        if presentFocusCue() { return }
         if dragging || falling || fileHover || model.busy != .none || chat.isOpen || confirm.isVisible || menuOpen || thinking { return }
-        if roamer?.moving == true { return }
+        if roamer?.moving == true || waitingForHand || stage.waking || courtesy != nil { return }
         if let t = returned { cameBack(after: t); return }
         if sleeping { sleepTick(idle: idle, now: now); return }
 
@@ -1828,8 +2298,9 @@ final class PetController {
             if idle < 10 {
                 // Back after a short while (a long absence is handled by cameBack).
                 if appKind != .video, mindTakes(.life) {
-                    wakeUp()
-                    mindAsk(MindEvent(key: "back", text: "你趴着睡着了，主人回到电脑前，你醒了过来", kind: .life))
+                    wakeUp { [weak self] in
+                        self?.mindAsk(MindEvent(key: "back", text: "你蜷着睡着了，主人回到电脑前，你醒了过来", kind: .life))
+                    }
                 } else {
                     wakeUp(line: appKind == .video ? nil : "greet.back.short")
                 }
@@ -1838,8 +2309,7 @@ final class PetController {
         case "night":
             // Morning, and you are at the computer: she wakes by herself.
             if !presence.isNight && idle < 10 {
-                wakeUp()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+                wakeUp { [weak self] in
                     guard let self = self, self.morningDue() else { return }
                     self.greetMorning()
                 }
@@ -1860,11 +2330,17 @@ final class PetController {
         noteEvent("主人离开了 \(Fmt.duration(t)) 后回来了")
         // In the middle of the night she sleeps on; she will see you in the morning.
         if sleeping && sleepReason == "night" && presence.isNight { return }
-        let wasAsleep = sleeping
-        if sleeping { wakeUp() }
         life.feel(4)
+        if sleeping {
+            wakeUp { [weak self] in self?.welcomeBack(after: t) }
+        } else {
+            welcomeBack(after: t)
+        }
+    }
+
+    private func welcomeBack(after t: TimeInterval) {
         if morningDue() {
-            DispatchQueue.main.asyncAfter(deadline: .now() + (wasAsleep ? 1.6 : 0.2)) { [weak self] in self?.greetMorning() }
+            greetMorning()
             return
         }
         // Watching a film without touching anything is not being away.
@@ -1875,13 +2351,10 @@ final class PetController {
             return
         }
         let key = t >= 8 * 3600 ? "greet.back.day" : t >= 2 * 3600 ? "greet.back.long" : "greet.back.short"
-        DispatchQueue.main.asyncAfter(deadline: .now() + (wasAsleep ? 1.5 : 0.2)) { [weak self] in
-            guard let self = self else { return }
-            self.stage.hop()
-            let back = t >= 2 * 3600 || Bool.random() ? "curtsy" : "wave"
-            self.perform(self.isQ ? back : (self.life.tier >= 2 ? "catPaw" : "happy"), seconds: 2.6, sprite: "welcome")
-            self.say(Persona.line(key), seconds: 4)
-        }
+        stage.hop()
+        let back = t >= 2 * 3600 || Bool.random() ? "curtsy" : "wave"
+        perform(isQ ? back : (life.tier >= 2 ? "catPaw" : "happy"), seconds: 2.6, sprite: "welcome")
+        say(Persona.line(key), seconds: 4)
     }
 
     /// Called once when the app starts.
@@ -1907,9 +2380,12 @@ final class PetController {
 
     private func greetMorning() {
         guard BrainConfig.proactive, isShown, !quiet else { return }
+        if sleeping {
+            wakeUp { [weak self] in self?.greetMorning() }
+            return
+        }
         life.greetedDay = Life.today()
         life.save()
-        if sleeping { wakeUp() }
         stage.hop()
         noteEvent("早上和主人打了招呼")
         react("morning", "早上了，主人今天第一次来到电脑前", kind: .life, invented: "morning") {
@@ -1971,8 +2447,8 @@ final class PetController {
         let full = model.status?.fullness ?? 100
         react("meal", "到\(slot == "lunch" ? "午饭" : "晚饭")时间了，提醒主人去吃饭（你自己的饱腹度 \(full)）", kind: .life) {
             var text = Persona.line("meal.\(slot)")
-            if full < 70 { text += "\n" + Persona.line("meal.ask") }
-            perform(isQ ? "eat" : "excited", seconds: isQ ? 3 : 2.2, sprite: "wait")
+            if self.model.hungerPrompt() != nil { text += "\n" + Persona.line("meal.ask") }
+            perform("wave", seconds: 2.2, sprite: "wait")
             say(text, seconds: 6)
         }
         return true
@@ -1992,24 +2468,17 @@ final class PetController {
         return true
     }
 
-    /// Hungry: now and then she eyes her parfait or the menu (the thought
-    /// cloud already shows it all the time).
     private func hungerCue(_ now: Date) -> Bool {
-        guard let s = model.status, s.isHungry else { return false }
-        let starving = s.mood == "starving"
-        guard now.timeIntervalSince(lastHungerCue) > (starving ? 8 : 15) * 60, mayChat(gap: 90) else { return false }
+        guard let prompt = model.hungerPrompt(at: now), mayChat(gap: 90),
+              now.timeIntervalSince(lastHungerCue) > 15 * 60 else { return false }
         lastHungerCue = now
-        let menu = s.totals("meal").count > 0 ? "，菜单上有能吃的（要主人点头）" : (s.last_scan_empty ? "，电脑里也没什么可吃的" : "")
-        react("hungry", "你\(starving ? "饿坏了" : "饿了")（饱腹度 \(s.fullness)）\(menu)", kind: .life, invented: "hungry") {
-            if starving {
-                roamer?.standUp()
-                transient(isQ ? "hungry" : "disappointed", seconds: 3.5)
-                say(Persona.line("starving"), seconds: 3.5)
-            } else {
-                perform(isQ ? "aah" : (Bool.random() ? "drool" : "lookParfait"), seconds: 2.4)
-                let key = s.totals("meal").count > 0 ? "hungry.menu" : (s.last_scan_empty ? "hungry.clean" : "hungry")
-                say(Persona.line(key), seconds: 3.5)
-            }
+        let starving = model.status?.mood == "starving"
+        perform(starving ? "hungry" : "aah", seconds: 3.5, sprite: starving ? "disappointed" : "drool")
+        switch prompt {
+        case .search:
+            say(Persona.line(starving ? "starving" : "hungry"), seconds: 4)
+        case .review(let dish):
+            say("闻到" + dish.name + "的香味啦～要一起看看菜单吗？", seconds: 4)
         }
         return true
     }
@@ -2043,8 +2512,11 @@ final class PetController {
 
     private func diskCue() -> Bool {
         let pressure = model.diskPulse.pressure
-        guard pressure != .normal, mayChat(gap: pressure.needsAttention ? 15 : 120),
-              let message = model.diskPulse.takeNotice(at: Date()) else { return false }
+        let target=model.reserveBytes
+        guard (pressure != .normal || target>0), mayChat(gap: pressure.needsAttention ? 15 : 120) else {return false}
+        let now=Date()
+        let notice = pressure.needsAttention ? nil : model.diskPulse.reserveWarning(target,at:now)
+        guard let message = notice ?? model.diskPulse.takeNotice(at:now) else {return false}
         perform(isQ ? "surprise" : "glasses", seconds: isQ ? 2.6 : 3.6)
         say(message, seconds: 6)
         return true
@@ -2052,7 +2524,8 @@ final class PetController {
 
     /// The kind of app you are using (never sent anywhere by name).
     private func trackApp(_ now: Date) {
-        guard let app = presence.frontApp, app.processIdentifier != getpid() else { return }
+        let app = presence.frontApp
+        if app?.processIdentifier == getpid(), appKind != .music { return }
         let k = presence.kind(of: app)
         if k != appKind {
             appKind = k
@@ -2135,21 +2608,17 @@ final class PetController {
         }
         // Getting about: along the bottom of the screen, up onto your windows and down again.
         let roll = Int.random(in: 0..<100)
-        if roll < (tired ? 22 : 50) {
+        if !isPinned, !stage.interacting, !quiet, roll < (tired ? 22 : 50) {
             let what = r.wander(lively: happy && !tired)
             if talk, what == "up" { say(["上去看看～", "嘿咻！", "这里视野好～"].randomElement()!, seconds: 2) }
             if talk, what == "sit" { say(["坐这儿陪你一会儿～", "晃晃脚～"].randomElement()!, seconds: 2.4) }
             if what != nil { return }
         }
         // Now and then a little show: swimming through the air, or peeking in from the edge.
-        if roll >= 50, roll < 57, !tired, now.timeIntervalSince(lastShow) > 10 * 60 {
+        if !isPinned, !stage.interacting, !quiet, !stage.savesEnergy, roll >= 50, roll < 53, !tired, now.timeIntervalSince(lastShow) > 20 * 60 {
             lastShow = now
-            if r.platform?.isGround == true, Bool.random() {
-                r.peek()
-            } else {
-                r.swimSomewhere()
-                if talk { say(["我可是鲸鱼，会在空气里游泳的～", "咕噜咕噜～游过去！"].randomElement()!, seconds: 2.6) }
-            }
+            if let p = r.platform, !p.isGround { r.sit() }
+            else { perform("lookaround",seconds:2.4) }
             return
         }
         // Sitting on a window edge, she mostly stays put.
@@ -2187,7 +2656,7 @@ final class PetController {
             "tea": ["喝口茶，歇一歇～"], "sneeze": ["阿嚏！……谁在想我？"], "spin": ["转个圈圈～"],
             "yawn": ["呼啊……有点困了"], "pillow": ["困困……抱着枕头陪你"], "aah": ["啊——想吃东西……"],
             "stretch": ["伸个懒腰～"], "peace": ["耶～"], "sulk": ["哼……"],
-            "lookaround": ["咦？刚才是什么声音……", "东看看，西看看～"], "write": ["记一下：今天要吃白饭", "（在小本子上写写画画）"],
+            "lookaround": ["咦？刚才是什么声音……", "东看看，西看看～"], "write": ["记一下：今天要吃米饭", "（在小本子上写写画画）"],
             "lounge": ["趴一会儿～", "（晃着小脚丫）"], "tailwag": ["（尾巴摇来摇去）", "嘿嘿～"],
         ]
         if let l = lines[chosen.0]?.randomElement() { say(l, seconds: 2.6) }
@@ -2204,7 +2673,7 @@ final class PetController {
             if late { return ("coffee", 4, "辛苦啦，喝口咖啡吧") }
             return ("typing", 5, nil)
         case .game: return ("gaming", 6, ["我也来！冲冲冲～", "左边左边！"].randomElement())
-        case .music: return ("music", 7, ["这首好好听～", "跟着节奏晃～"].randomElement())
+        case .music: return presence.playback.confirmed(presence.frontApp) ? ("music", 7, nil) : nil
         case .video: return ("tea", 7, nil)
         case .browser: if Int.random(in: 0..<3) == 0 { return ("read", 6, nil) }
         case .other: break
@@ -2254,6 +2723,7 @@ final class PetController {
     // MARK: - events from the model
 
     func startForaging() {
+        endPlay()
         if sleeping { wakeUp() }
         roamer?.leaveEdge()
         card.hide()
@@ -2280,43 +2750,31 @@ final class PetController {
         bytes >= 1 << 30 ? "eat3" : bytes >= 100 << 20 ? "eat2" : "eat"
     }
 
-    /// The bowl she is eating from right now.
-    private var eatingBowl = "eat"
-
-    /// How much she is eating turned out (a dragged-in folder is measured after she starts).
-    func mealSize(_ bytes: Int64) {
-        let b = Self.bowl(for: bytes)
-        guard b != eatingBowl else { return }
-        eatingBowl = b
-        if model.busy == .eating, Date() >= transientUntil { refresh() }
+    func digestedDishes(_ dishes:[WhaleDish]) {
+        guard !dishes.isEmpty, isShown, !quiet, !sleeping, !dragging, !fileHover else {return}
+        stage.serveDishes(dishes)
     }
 
-    func startEating(bytes: Int64 = 0) {
-        eatingBowl = Self.bowl(for: bytes)
-        if sleeping { wakeUp() }
+    func startEating(dishes:[WhaleDish]) {
+        if sleeping {wakeUp()}
         roamer?.leaveEdge()
         card.hide()
         transientUntil = .distantPast
         refresh()
-        stage.crumbs(6)
-        Voice.shared.sound("nom")
-        if !bubble.isVisible, Bool.random() { say(Persona.line("eat.start"), seconds: 2) }
-        eatTimer?.invalidate()
-        eatTimer = Timer.scheduledTimer(withTimeInterval: 0.9, repeats: true) { [weak self] _ in
-            self?.stage.crumbs(4)
-            Voice.shared.sound("nom")
-        }
+        stage.previewDishes(dishes)
     }
 
     func stopEating() {
-        eatTimer?.invalidate()
-        eatTimer = nil
+        stage.previewDishes([])
         refresh()
     }
 
-    func ate(bytes: Int64, count: Int, snacks: Bool) {
-        eatTimer?.invalidate()
-        eatTimer = nil
+    func ate(_ receipt: EatResult, snacks: Bool = false) {
+        guard let moved = receipt.eaten, !moved.isEmpty else { stopEating(); return }
+        let dishes = moved.prefix(3).map(\.dish)
+        let count = moved.reduce(0) { $0 + max(1, $1.pendingBites.count) }
+        let bytes = receipt.bytes
+        stage.previewDishes([])
         life.feel(8)
         life.rest(4)
         bond(0.6, "eat", cap: 2)
@@ -2325,21 +2783,57 @@ final class PetController {
         if sleeping { wakeUp() }
         roamer?.standUp()
         // The bigger the meal, the bigger her bowl and the higher the rice.
-        eatingBowl = Self.bowl(for: bytes)
+        let eatingBowl = Self.bowl(for: bytes)
         stage.play(isQ ? eatingBowl : "eat", restart: true)
         transientUntil = Date().addingTimeInterval(isQ ? 2.6 : 1.8)
-        stage.crumbs(8)
+        stage.serveDishes(dishes)
         Voice.shared.sound("nom")
         DispatchQueue.main.asyncAfter(deadline: .now() + (isQ ? 2.5 : 1.6)) { [weak self] in
             guard let self, self.isShown, !self.sleeping, !self.quiet else { return }
-            self.stage.floatText("暂存 \(Fmt.bytes(bytes))")
+            self.stage.floatText("饱腹 \(receipt.fullness)/100")
             self.stage.hearts(4)
             self.transient(bytes > 1 << 30 ? "celebrate" : (self.isQ ? "proud" : "joy"), seconds: 2.6)
             Voice.shared.sound("ding")
         }
-        react("ate", "你把 \(count) 样东西放进胃里，暂存 \(Fmt.bytes(bytes))，消化前能撤回。磁盘空间要等消化后才会释放", kind: .feed) {
-            say("啊呜～\(count) 样都放进胃里了，共 \(Fmt.bytes(bytes))。消化前可以撤回～", seconds: 5, force: true)
+        let taste = receipt.taste
+        react("ate", "\(taste)你把 \(count) 样东西放进胃里，暂存 \(Fmt.bytes(bytes))，消化前能撤回。磁盘空间要等消化后才会释放", kind: .feed) {
+            say("\(taste)\n已暂存 \(count) 项，共 \(Fmt.bytes(bytes))。消化前可以撤回。", seconds: 5, force: true)
         }
+    }
+
+    /// Reply with what was actually verified in this scan. Paths stay in the local list.
+    func reviewed(_ menu: ForageMenu, filter: FoodFilter) {
+        guard isShown else { return }
+        let items = (menu.candidates ?? []).filter(filter.includes)
+        let line: String
+        if let largest = items.max(by: { $0.bytes < $1.bytes }) {
+            let total = model.totals(items)
+            let estimate = total.shared ? "考虑共享空间后，" : ""
+            let amount = (items.contains { !$0.size_exact } ? "至少 " : "") + Fmt.bytes(total.bytes)
+            let tip: String
+            switch largest.kind {
+            case "duplicate":
+                tip = largest.keep_locked == true ? "上次留好的原件已经锁定，可以单独选新副本。" : "先选想保留的那份，再勾要暂存的副本。"
+            case "partial_download": tip = "还想续传的话，记得留着。"
+            case "build_cache", "deps": tip = "清理后下次构建可能会慢一些。"
+            default: tip = "勾好想清理的，我再帮你暂存。"
+            }
+            let count = filter == .duplicates ? "\(items.count) 组、\(total.count) 份副本" : "\(total.count) 项"
+            let summary = "\(count)。\(estimate)删除后预计能腾出 \(amount)。"
+            let name = largest.keep_path.map { ($0 as NSString).lastPathComponent } ?? largest.title
+            let biggest = items.count > 1 ? "最大的是「\(short(name))」\(largest.kind == "duplicate" ? "这组" : "")。" : ""
+            line = summary + "\n" + biggest + (items.count > 1 ? "这份":"看起来") + "像" + largest.dish.name + "。" + tip
+            transient("nod", seconds: 2.5)
+        } else {
+            let extra = filter.relevantNote(menu.notes).map { "\n" + short($0, 42) } ?? ""
+            if filter == .recommended, model.status?.isHungry == true {
+                perform("proud", seconds: 2.4, sprite: "joy")
+                line = Persona.line("forage.nothing.hungry") + extra
+            } else {
+                line = (filter == .recommended || filter == .all ? "这次没找到合适的清理项。" : "这次没找到符合条件的\(filter.rawValue)。") + extra
+            }
+        }
+        say(line, seconds: 7, force: true, voice: .reply)
     }
 
     /// A search finished (by you, by her brain, or by the daily check).
@@ -2355,7 +2849,7 @@ final class PetController {
             if meal.count > 0 { what.append("正餐 \(meal.count) 样（\(Fmt.bytes(meal.bytes))，要主人点头才能吃）") }
             if snack.count > 0 { what.append("零食 \(snack.count) 样（缓存）") }
             if maybe.count > 0 { what.append("看不准的 \(maybe.count) 样") }
-            mindAsk(MindEvent(key: "found", text: "你刚在电脑里找到了吃的：" + what.joined(separator: "、") + "。想知道是什么可以用 pet_menu 看", kind: .feed))
+            mindAsk(MindEvent(key: "found", text: "你刚在电脑里找到了吃的：" + what.joined(separator: "、") + "。想知道汇总可以用 pet_status 看", kind: .feed))
             return
         }
         var parts: [String] = []
@@ -2364,9 +2858,9 @@ final class PetController {
         if maybe.count > 0 { parts.append("看不准的 \(maybe.count) 样") }
         let tail: String
         if meal.count > 0 {
-            tail = "右键点我、选「菜单…」看看，主人点头了我才吃～"
+            tail = "打开「看菜单」瞧瞧，等你选好、确认暂存再开饭～"
         } else if snack.count > 0 {
-            tail = (model.status?.auto_snacks ?? true) ? "零食我自己吃掉就好～" : "零食要不要也给我吃？"
+            tail = (model.status?.auto_snacks ?? false) ? "零食我自己吃掉就好～" : "零食要不要也给我吃？"
         } else {
             tail = "要不要看看菜单？"
         }
@@ -2375,12 +2869,10 @@ final class PetController {
 
     func foundNothing() {
         if model.status?.isHungry == true {
-            transient("disappointed", seconds: 4)
-            react("found.none", "你去电脑里找吃的，什么都没找到，肚子还饿着", kind: .feed) {
-                say(Persona.line("forage.nothing.hungry"), seconds: 4)
-            }
+            perform("proud", seconds: 2.4, sprite: "joy")
+            say(Persona.line("forage.nothing.hungry"), seconds: 4)
         } else {
-            react("found.none", "你去电脑里找吃的，什么都没找到（电脑很干净）", kind: .feed) {
+            react("found.none", "这次在检查过的位置没找到符合条件的文件", kind: .feed) {
                 perform("proud", seconds: 2.4, sprite: "joy")
                 say(Persona.line("forage.nothing"), seconds: 4)
             }
@@ -2389,85 +2881,631 @@ final class PetController {
 
     func refused(_ text: String) {
         stopEating()
-        stage.play("disappointed", restart: true)
-        transientUntil = Date().addingTimeInterval(2.5)
+        transient("disappointed", seconds: 2.5)
         Voice.shared.sound("hmph")
         say(text, seconds: 5, force: true)
     }
 
     func oops(_ message: String) {
         stopEating()
-        stage.play(isQ ? "scratch" : "error", restart: true) { [weak self] in self?.refresh() }
-        transientUntil = Date().addingTimeInterval(1.5)
+        transient(isQ ? "scratch" : "error", seconds: isQ ? 2 : 1.5)
         say("（挠头）出错了：\(message)", seconds: 7, force: true)
-    }
-
-    /// A treat from your hand (from the menu, the 🍚 cloud or her parfait).
-    func treated(_ t: TreatResult) {
-        if sleeping { wakeUp() }
-        noteTouch()
-        let custom = nextTreatLine
-        nextTreatLine = nil
-        guard t.eaten else {
-            let full = t.refused == "full"
-            react("treat.no", "主人想喂你\(t.name)，可是\(full ? "你已经吃饱了" : "今天的点心已经吃够了（每天最多 6 份）")", kind: .feed) {
-                if full {
-                    perform("sweat", seconds: 2.2, sprite: "error")
-                    say(Persona.line("treat.full"), seconds: 3)
-                } else {
-                    perform("pout", seconds: 2.4, sprite: "disappointed")
-                    say(Persona.line("treat.limit"), seconds: 3.5)
-                }
-            }
-            return
-        }
-        let food: [String: (act: String, crumbs: [String])] = [
-            "rice": ("happy", ["🍚"]), "omurice": ("omurice", ["🍳", "🍅"]),
-            "fish": ("catPaw", ["🐟"]), "parfait": ("happy", ["🍓", "🍨"]),
-        ]
-        let f = food[t.kind] ?? (act: "happy", crumbs: ["🍚"])
-        let busyFor: TimeInterval = t.kind == "omurice" ? 6.2 : 3
-        transientUntil = Date().addingTimeInterval(busyFor)
-        stage.play("eat", restart: true)
-        stage.crumbs(5, symbols: f.crumbs)
-        Voice.shared.sound("nom")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { Voice.shared.sound("nom") }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { Voice.shared.sound("nom") }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
-            self?.stage.hearts(t.kind == "rice" ? 6 : 4)
-            Voice.shared.sound("ding")
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + busyFor + 0.1) { [weak self] in self?.refresh() }
-        life.feel(t.kind == "rice" ? 14 : 10)
-        life.rest(5)
-        bond(1.2, "treat", cap: 4)
-        noteEvent("主人喂了\(t.name)（饱腹度 \(t.fullness)）")
-        react("treat", "主人亲手喂了你\(t.name)（饱腹度现在 \(t.fullness)）", kind: .feed, invented: "fed") {
-            say(custom ?? Persona.line("treat.\(t.kind)"), seconds: 3.5, force: true)
-        }
-        // A full tummy makes her sleepy.
-        if t.fullness >= 85 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 9) { [weak self] in
-                guard let self = self, !self.sleeping, !self.dragging, Date() >= self.transientUntil else { return }
-                self.perform("yawn", seconds: 1.8)
-                Voice.shared.sound("yawn")
-                self.life.tired(by: 6)
-            }
-        }
     }
 
     // MARK: - chatting
 
-    /// Double-click: a little box to type into. She turns to look at it.
+    private func updateFocusTimer() {
+        focusTimer?.invalidate()
+        focusTimer = nil
+        onFocusUpdate?()
+        guard focusEnd != nil else { return }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self, let end = self.focusEnd else { return }
+            if end > Date() {
+                self.onFocusUpdate?()
+            } else {
+                self.finishFocus()
+                self.focusCue = end
+                _ = self.presentFocusCue()
+            }
+        }
+        timer.tolerance = 0.06
+        RunLoop.main.add(timer, forMode: .common)
+        focusTimer = timer
+    }
+
+    private func presentFocusCue() -> Bool {
+        guard let focusCue else { return false }
+        if Date().timeIntervalSince(focusCue) > 3600 { self.focusCue = nil; return false }
+        guard isShown, !systemQuiet, !sleeping, !dragging, !menuOpen, !confirm.isVisible, !thinking,
+              !Ears.shared.listening, !transcribing, !waitingForHand, model.busy == .none,
+              !bubble.isVisible, presence.idle < 120 else { return false }
+        self.focusCue = nil
+        perform("stretch", seconds: 3, sprite: "joy")
+        say("时间到啦。伸个懒腰，陪我歇一小会儿吧。", seconds: 5, voice: .alert)
+        return true
+    }
+
+    func endPlay() {
+        if waitingForHand { bubble.hide() }
+        game = HandGame()
+        lastGesture = nil
+        offeredHugUntil = .distantPast
+        localResponse?.cancel()
+    }
+
+    private func finishFocus() {
+        focusEnd = nil
+        focusTime = FocusTime()
+        if !isPinned, courtesy == nil, roamer?.platform == nil, !dragging { roamer?.settle() }
+        transientUntil = .distantPast
+        refresh()
+    }
+
+    /// Keep short exchanges local, including follow-up turns while voice input is active.
+    func handle(_ request: CompanionRequest, byVoice: Bool = false) {
+        let now = Date()
+        offeredHugUntil = .distantPast
+        localResponse?.cancel()
+        switch request {
+        case .play, .hand, .encore, .gesture: break
+        default: endPlay()
+        }
+        var pose = "nod"
+        let line: String
+        var detail: ChatPanel.Detail?
+        switch request {
+        case .comfort:
+            pose = "love"
+            offeredHugUntil = now.addingTimeInterval(20)
+            line = "今天辛苦啦。要抱一下吗？点点我的头，或者说「好呀」。"
+        case .quietMeeting(let on):
+            SFX.quietUntil = on ? now.addingTimeInterval(1800) : .distantPast
+            if on {
+                cancelConversation()
+                line = "我先安静 30 分钟。提前结束就告诉我「开完会了」。"
+            } else {line = "会议静音已结束。原来的声音设置没变。"}
+        case .inspectionStatus, .lastInspection:
+            pose = "glasses"
+            if model.goalMode.phase != .idle || model.lastGoalInspection {
+                line=model.goalStatusLine
+                detail = .goal
+                if request == .lastInspection{model.onGoal?(nil,false)}
+            } else if let task=model.inspectionTask, model.disk.phase == .scanning {
+                line = model.inspection.label + "，已用 \(max(0,Int(now.timeIntervalSince(task.began)))) 秒。"
+                if request == .lastInspection {onOpenDisk?(model.diskFilter)}
+            } else if let report=model.disk.report, report.valid(at:now), !model.spaceChecking, model.care.phase == .idle,
+                      report.scanned_at > (model.spaceReview?.scanned_at ?? .distantPast) {
+                let n=report.caches.count
+                line = n==0 ? "这次没有核实到能直接清理的缓存。" : "这次核验了 \(n) 组缓存，合计 \(Fmt.bytes(DiskReport.occupied(report.caches)))。"
+                if request == .lastInspection {onOpenDisk?(.all)}
+            } else if let task=model.inspectionTask, model.spaceChecking || model.care.phase == .checking {
+                let elapsed = max(0,Int(now.timeIntervalSince(task.began)))
+                line = [model.inspection.label,model.inspection.count,"已用 \(elapsed) 秒"].compactMap{$0}.joined(separator:" · ") + "。还不能准确预计完成时间。"
+                detail = model.spaceChecking ? .inspection : .care
+                if request == .lastInspection {
+                    if model.spaceChecking {model.onShowReview?()} else {model.onShowCare?()}
+                }
+            } else if let report=model.spaceReview, report.scanned_at > (model.care.plan?.report.scanned_at ?? .distantPast) {
+                line = "上次复核于 " + report.scanned_at.formatted(date:.abbreviated,time:.shortened) + "，" + report.spoken
+                detail = .inspection
+                if request == .lastInspection {model.onShowReview?()}
+            } else if let plan=model.care.plan {
+                line = plan.valid(at:now) ? model.care.resultLine(plan,pulse:model.diskPulse,at:now) : "上次结果已过期。要核对现在的情况，可以说「只扫描不删除」。"
+                detail = .care
+                if request == .lastInspection {model.onShowCare?()}
+            } else {
+                line = model.care.failure ?? model.spaceReviewError ?? "还没有完成的检查。说「只扫描不删除」就可以开始。"
+            }
+        case .joint(let q):
+            pose="glasses"
+            line=model.objectives.present(q,model:model){[weak self] message in
+                guard let self,self.chat.isOpen else{return}
+                self.chat.remember(message)
+            }
+            if !q.readingOnly {detail = .goal}
+        case .resources(let page):
+            pose="glasses"
+            if page==4 {model.onCloseout?()} else {model.onResources?(page)}
+            if page==4 {line="已打开任务收尾。先核对谁还在用，未登记的资源只观察。"}
+            else if page==0 {
+                let level=model.resources.current?.pressureText ?? "正在读取"
+                line="内存压力"+level+"。已打开资源体检，按应用和服务分开看。对话不会关闭任何进程。"
+            }else if page==1{line="我把全盘变化和实际处理的文件分开列了。"}
+            else if page==2{line="可在「旧版本」核对运行包和插件。我只列依据，文件留在原位。"}
+            else{line="选一个本机工作目录，我会把大文件和相同副本列给你。"}
+        case .keepServices:
+            model.resources.cancel()
+            model.closeout.setPause(true)
+            line="已撤回未发出的退出请求，自动归还也已暂停。已发出的请求会继续核验。"
+        case .endGoal:
+            let active=model.goalMode.applying || model.cacheTask != nil
+            model.stopGoalWork()
+            model.stopCaches()
+            model.resources.cancel()
+            if model.care.phase == .checking || model.care.phase == .checkingAgain {model.cancelInspection()}
+            if model.finishReserveGoal(){
+                line=active ? "已结束目标，并请求停在当前步骤。已完成的操作会保留回执。" : "已结束本次目标，清空了勾选。长期设置保持不变。"
+            }else{
+                line=active ? "已请求停止处理。本轮保护仍在，目标没有结束。":"继续保留本轮保护和目标。"
+            }
+        case .stopInspection:
+            let wasWatching=model.keeper.enabled || model.keeper.running
+            model.stopKeeper()
+            if model.resources.review != nil {model.resources.cancel()}
+            let inquiryActive=model.cleanupInquiry.map{$0.busy || $0.thinking || !$0.selected.isEmpty} ?? false
+            let inspecting=model.cancelReview()
+            if let inquiry=model.cleanupInquiry,inquiryActive {
+                line=inquiry.interrupt()
+            } else if let batch=model.batchJudgment,batch.busy {
+                batch.stop()
+                line="已停止整批判断，文件没有变动。"
+            } else if let work=model.workJudgment,work.thinking {
+                work.reset()
+                line="已停止这次作品判断，文件和选择都没变。"
+            } else if model.cacheTask != nil {
+                model.stopCaches()
+                line="已请求停止。当前步骤完成后不再处理下一项，稍后给你回执。"
+            } else if model.goalMode.applying {
+                model.stopGoalWork()
+                line="我会在当前副本核实后停止，不再处理下一份。"
+                detail = .goal
+            } else if model.inspectionTask != nil && model.care.phase == .checkingAgain {
+                model.cancelInspection()
+                line=GoalInterruption.followUp.message
+            } else if model.inspectionTask != nil && (model.goalMode.phase == .checking || model.spaceChecking || model.care.phase == .checking || model.disk.phase == .scanning) {
+                model.cancelInspection()
+                line = "已停止这次检查，未更改文件。需要时可以重新扫描。"
+            } else if inspecting {
+                line="已请求停止本轮核对。已处理的部分会保留回执。"
+            } else if let inquiry=model.cleanupInquiry,inquiry.receipt != nil {
+                line=inquiry.interrupt()
+            } else {
+                model.safetyGeneration += 1
+                model.clearCleanupSelections()
+                line = (wasWatching ? "已请求停止自动守护。":"")+"已撤销本轮勾选。要暂停长期策略，请说「暂停自动清理」。"
+            }
+        case .missingCopies:
+            pose = "glasses"
+            if model.canAct, let plan=model.care.plan, plan.valid(at:now) {
+                let rows=plan.report.stored.filter{$0.verdict?.kind == "missing"}
+                if rows.isEmpty {
+                    line = "这轮已核实的暂存里没有发现保留件缺失的记录。"
+                    detail = .care
+                } else {
+                    model.onRecoveryPreview?(EvidenceFilter(items:rows))
+                    line = "有 \(rows.count) 组可能只剩最后一份。已打开对应的暂存和原位置，没有恢复或删除文件。"
+                    detail = .stomach
+                }
+            } else if model.canAct {
+                model.onCare?(CareRequest(goal:.explore,readOnly:true,question:.lostKeeper),true)
+                detail = .care
+                line = "我先核对保留件。结果里可以查看原位置，文件暂时不动。"
+            } else {line = "等当前操作完成，再看哪些可能只剩一份。"}
+        case .localInfo(let answer):
+            line = answer
+        case .cleanupHistory(let question):
+            pose = "glasses"
+            line = CleanupHistory.read(question, now: now)
+        case .reviewAndUpdates:
+            pose = "glasses"
+            if model.canAct {
+                model.onCare?(CareRequest(goal:.explore,readOnly:true,question:.deeperStored,includeUpdates:true),true)
+                detail = .care
+                line = "我来复核暂存和旧更新。只检查，不改开关，不删除。"
+            } else { line = "还在处理上一轮，暂时没开始这次复核。" }
+        case .storedDetails(let question):
+            pose = "glasses"
+            if model.canAct,let plan=model.care.plan,plan.valid(at:now) {
+                let rows=plan.report.matchingCopies(question)
+                if rows.isEmpty {
+                    line = "这轮没有能对应上的独立副本。可以打开复核结果，按文件名或路径找。"
+                    detail = .care
+                } else {
+                    let filter=EvidenceFilter(items:rows)
+                    model.onCareDetail?(.priority,filter)
+                    detail = .review(filter)
+                    let bytes=rows.reduce(Int64(0)){$0+($1.depth?.bytes ?? 0)}
+                    line = "找到 \(rows.count) 组，已核实 \(Fmt.bytes(bytes)) 内容相同。打开了对应的暂存和保留件路径。"
+                }
+            } else if model.canAct {
+                model.onCare?(CareRequest(goal:.explore,readOnly:true,question:.deeperStored),true)
+                detail = .care
+                line = "我先重新核对暂存，再看哪些有独立副本。只检查，不移动文件。"
+            } else { line = "这轮仍在处理，结束后再看具体文件吧。" }
+        case .interactionHelp:
+            pose = "wave"
+            line = "在我头顶左右挥挥鼠标，看看我怎么回你。还可以摸头、点尾巴，或者说「猜拳」。拖住我停一下，看到小爱心再松手，我就留下啦。"
+        case .makeWay:
+            if courtesy == nil, !dragging, !falling, roamer?.moving != true, roamer?.edge == nil {
+                chat.close(keepDraft: true)
+                let body = spriteOnScreen
+                moveAside(body: body, offset: route(for: body, avoiding: NSEvent.mouseLocation) ?? .zero,
+                          now: CACurrentMediaTime())
+            }
+            courtesy?.stayAside(until: CACurrentMediaTime() + 6)
+            line = courtesy == nil ? "这里挪不开，拖我到旁边吧。" : "你先点，我等会儿再回来。"
+        case .returnHere:
+            if courtesy != nil {
+                chat.close(keepDraft: true)
+                courtesy?.comeBack()
+                line = "我这就回来。"
+            } else { line = "我在这里。拖住我就能换个地方陪你。" }
+        case .pin(let on):
+            setPinned(on)
+            line = on ? "我就在这里陪你。想让我走动时，说「去玩吧」就好。" : "好，松开啦。"
+        case .focus(let minutes):
+            guard (1...180).contains(minutes) else {
+                return handle(.focusHelp, byVoice: byVoice)
+            }
+            focusCue = nil
+            focusEnd = now.addingTimeInterval(TimeInterval(minutes * 60))
+            focusTime = FocusTime()
+            walkTimer?.invalidate()
+            if roamer?.chosenSeat != true {
+                roamer?.lift()
+                roamer?.sync()
+            }
+            syncPresence()
+            pose = "read"
+            line = "我陪你安静看会儿书，\(minutes) 分钟后提醒你。"
+        case .focusStatus:
+            if let remaining = focusCountdown {
+                line = "还剩 \(remaining)，到点我叫你。"
+            } else if focusCue != nil {
+                focusCue = nil
+                line = "这一轮刚结束，休息一下吧。"
+            } else {
+                line = "现在没有计时。跟我说「陪我专注 25 分钟」就能开始。"
+            }
+        case .focusHelp:
+            line = focusing ? "说「结束专注」就能停下计时。也可以在「陪伴」里结束专注。" : "可以专注 1 到 180 分钟。比如说「陪我专注半小时」。"
+        case .endFocus:
+            let active = focusEnd != nil
+            focusCue = nil
+            if active { finishFocus() }
+            pose = "stretch"
+            line = active ? "收工，辛苦啦！" : "我在呢，随时可以聊。"
+        case .play:
+            bubble.onLineEnd = nil
+            game.start(now: now)
+            lastGesture = nil
+            pose = "peace"
+            line = chat.isOpen ? "我出好啦，轮到你了！" : "我选好啦！你可以直接说。\n摸头出石头，戳肚子出剪刀，\n点尾巴出布。"
+        case .hand(let hand):
+            guard let result = game.play(hand, now: now) else {
+                lastGesture = nil
+                line = "要猜拳吗？说「来一局」，等我选好再一起出！"
+                break
+            }
+            line = result.text
+            pose = result.pose
+            stage.crumbs(4, symbols: ["✨"])
+        case .stopPlaying:
+            line = "好，收爪。下回再玩～"
+        case .encore:
+            if let (action, time) = lastGesture, now.timeIntervalSince(time) < 60 {
+                return handle(.gesture(action), byVoice: byVoice)
+            }
+            if now < game.expires { return handle(.play, byVoice: byVoice) }
+            if focusing { return handle(.focusStatus, byVoice: byVoice) }
+            line = "想再玩什么？抱抱、猜拳，还是看我跳个舞？"
+        case .gesture(let action):
+            let again = lastGesture.map { $0.0 == action && now.timeIntervalSince($0.1) < 60 } ?? false
+            lastGesture = (action, now)
+            game = HandGame()
+            pose = action.pose
+            line = action.line(repeating: again)
+            switch action {
+            case .hug, .heart: stage.hearts(again ? 7 : 4)
+            case .highFive, .cheer: stage.crumbs(5, symbols: ["✨"])
+            case .spout: stage.crumbs(5, symbols: ["💧"])
+            case .dance, .spin: stage.bounce(strength: 0.4)
+            }
+        case .status:
+            pose = "wave"
+            let hungry = model.status?.isHungry == true
+            let mood = life.energy < 25 ? "有点困" : hungry ? "肚子有点饿" : life.mood > 10 ? "挺开心" : "想安静待一会儿"
+            line = "咱们认识 \(life.daysTogether) 天啦。我现在\(mood)。" + (isPinned ? "我会守在这里。" : "")
+        case .appetite:
+            pose = "think"
+            if let prompt = model.hungerPrompt() {
+                line = "肚子咕噜咕噜～右键选「\(prompt.title)」，挑出不用的东西，确认暂存后我就开饭啦。"
+            } else if model.status?.isHungry == false {
+                line = "肚子还饱着呢～下次清理时，暂存进去的文件就是我的饭。"
+            } else {
+                line = "清理时成功暂存的东西才算一餐。不用为我特意删东西哦。"
+            }
+        case .freeSpace:
+            pose = "glasses"
+            if let disk = DiskReading.current() {
+                let staged = model.status?.stomach.bytes ?? 0
+                line = "磁盘还剩 \(Fmt.bytes(disk.free))。" + (staged > 0 ? "我胃里暂存的 \(Fmt.bytes(staged)) 还占着空间。" : "")
+            } else {
+                line = "这次没读到磁盘余量，稍后再问我吧。"
+            }
+        case .pauseAllCleanup:
+            pose = "nod"
+            line = model.pauseAllCleanup()
+        case .packageSafety:
+            pose = "glasses"
+            if let s = model.status {
+                line = s.auto_sort == true ? "下载包托管已开。闲置满 90 天的合格包可能被移入胃里。再等 30 天，原位另有相同副本才会自动删除暂存件。" : "下载包托管已关。安装包不会被自动移走或删除。"
+            } else {line = "暂时读不到设置，无法确定下载包托管有没有开启。"}
+        case .protectFiles:
+            pose = "glasses"
+            model.onOpenProtection?()
+            line = "在「已保护」点「添加保护」，选文件或文件夹。以后扫描和自动清理都会跳过它。"
+        case .findFiles(let scope,let words):
+            pose = "glasses"
+            model.clearCleanupSelections()
+            model.diskCriteria = DiskQuery(text:words)
+            onOpenDisk?(scope)
+            switch scope {
+            case .duplicates: line = "我会在本机核对同大小模型的完整内容，找出相同副本，不会移动或删除。"
+            case .models: line = "我来盘点模型和数据块，看看哪些还有引用。"
+            case .creative: line = "我来查工作区，保留作品和过程文件。"
+            case .videos: line = "近期有活动的视频会排在前面，是否由 AI 生成还需要核对。"
+            case .renderCaches: line = "我来查渲染缓存，不动原始帧和成片。"
+            default: line = "我按占用整理清单，没勾选任何文件。你可以先看位置和用途，再一起决定。"
+            }
+        case .cleanupDeclined:
+            let activeGuard=model.keeper.enabled || model.keeper.running
+            model.clearCleanupSelections()
+            if activeGuard {
+                line = model.keeper.running ? "已请求停止本轮自动守护。已处理的部分会写进回执，其他规则独立运行。":"已停止本轮自动守护。要暂停其他规则，请说「暂停自动清理」。"
+            } else if model.cacheTask != nil || model.goalMode.applying {
+                line="已请求停止后续处理，已完成的部分会列在回执里。"
+            } else if model.care.phase == .applying || model.reliefRunning {
+                line = "已确认的操作正在执行，无法用对话撤回。我不会追加新的清理。"
+            } else {
+                line = model.busy == .none ? "好，空间管家这轮只看，已取消勾选。" : "上次操作已经开始，这次我不再追加。"
+            }
+        case .cleanupSafety:
+            pose = "glasses"
+            let state = model.status?.permissionSummary ?? "未能读取当前授权。"
+            line = state + "原始渲染帧和成片不自动清理。担心误判，可以先说「我想保护一个文件夹」。"
+        case .cleanupSettings:
+            pose = "glasses"
+            line = (model.status?.permissionSummary ?? "未能读取当前授权。") + "在「清理空间 → 自动清理与观察」可逐项查看。"
+        case .creatorGoal(let goal):
+            pose = "glasses"
+            if model.canAct || model.goalMode.phase != .idle {
+                model.onGoal?(goal,goal != nil && model.canAct)
+                detail = .goal
+                line = model.goalMode.phase == .checking ? "我先核对工作副本和交付件。只查不动，结果会放在目标模式里。" : model.goalStatusLine
+            } else {line = "上一轮还没结束，这次没有开始。"}
+        case .care(let request):
+            pose = "glasses"
+            if request.goal != .explore && request.question==nil && model.canAct {
+                if request.readOnly{model.clearCleanupSelections()}
+                model.onGoal?(request.goal,true)
+                detail = .goal
+                line=model.goalMode.phase == .checking ? "我会按这个目标找空间，先查能保留两个路径的副本。处理前等你确认。" : model.goalStatusLine
+                break
+            }
+            if request.readOnly { model.care.previewOnly() }
+            if model.canAct {
+                model.onCare?(request,false)
+                detail = .care
+                if let plan = model.care.plan, plan.valid(at:now), model.care.phase == .idle {
+                    line = model.care.resultLine(plan,pulse:model.diskPulse,at:now)
+                } else {
+                    line = request.readOnly ? "开始只读检查。随时可以问进度，也可以让我停止检查。" : "我先核对缓存和占用，算出一份方案。等你看过再决定。"
+                }
+            } else {
+                line = model.care.phase == .checking ? "正在核对这一轮，结果会放到「空间管家」里。" : "我还在处理上一次操作，这次没有开始。"
+            }
+        case .careQuestion(let q):
+            pose = "glasses"
+            if q == .gap && model.objectives.goal != nil {
+                line=model.objectives.statusText(model)
+                detail = .goal
+            }else if q == .gap && (model.goalMode.session != nil || model.goalMode.canStop) {
+                line=model.goalStatusLine
+                detail = .goal
+            }else if q == .outcome,let result=model.goalMode.receipt,model.lastGoalInspection {
+                line=result.summary+"。"+result.status
+                detail = .goal
+            }else if q == .updateProgress {
+                if model.status?.update_observation_blocked == true {
+                    line = "旧更新观察记录未能核实，暂存继续保留。"
+                } else if let o = model.status?.update_observation {
+                    line = o.line
+                    detail = .observation(.updateProgress)
+                } else {
+                    line = model.status == nil ? "暂时没读到旧更新观察记录。" : "还没开始观察旧更新。可以在「清理空间 → 自动清理与观察」里选择仅观察，聊天不会改设置。"
+                }
+            } else if q == .webPolicy {
+                if model.status?.web_observation_blocked == true {
+                    line = "应用缓存观察记录异常，自动清理已暂停。可以先停止这轮观察。"
+                } else if let watch = model.status?.web_observation {
+                    line = watch.line
+                    detail = .observation(.webPolicy)
+                } else if let s = model.status {
+                    line = s.webAutomationSummary
+                } else { line = "暂时没读到应用缓存开关。" }
+            } else if case .archiveKind(let kind) = q {
+                line = model.status?.archiveReply(for:kind,now:now) ?? "暂时没读到观察记录。"
+            } else if q == .archives {
+                if model.status?.archives != nil {detail = .observation(.archives)}
+                line = model.status?.archiveReply ?? "还没读到观察记录，可以在「清理空间 → 自动清理与观察」查看。"
+            } else if q == .renewable {
+                if let s = model.status {
+                    line = CleanupCoverage(s).renewableReply
+                } else {
+                    line = "暂时没读到状态，可以在「清理空间 → 自动清理与观察」查看。"
+                }
+            } else if q == .showSelection {
+                if model.canAct, let plan = model.care.plan, plan.valid(at:now), !model.care.request.readOnly {
+                    model.onShowCare?()
+                    line = model.care.picks.isEmpty ? "这次还没选缓存。你可以先看建议。" : "已打开这份方案。请核对勾选的缓存，只有在窗口里确认才会清理。"
+                } else {
+                    line = "这次没有可直接确认的方案。需要时请打开「空间管家」重新核对。"
+                }
+            } else if q == .outcome && model.care.last == nil {
+                line = CleanupHistory.read("上次清了多少",now:now)
+            } else if let answer = model.care.reply(q,pulse:model.diskPulse,at:now) {
+                line = answer
+                if [.deeperStored,.storedVerdict,.lostKeeper,.oldUpdates].contains(q),model.canAct,
+                   let plan = model.care.plan {
+                    model.care.request = CareRequest(goal:.explore,readOnly:true,question:q)
+                    model.care.accept(plan,afterAction:false)
+                    model.onShowCare?()
+                    detail = .care
+                }
+            } else if model.care.plan == nil && model.care.phase == .idle && (q == .gap || q == .held) {
+                line = "还没设定空间目标。可以告诉我「帮我腾出 2 GB」或「留足 20 GB」。"
+            } else if model.canAct {
+                let goal = model.care.target > 0 ? CareGoal.floor(model.care.target) : .explore
+                model.onCare?(CareRequest(goal:goal,readOnly:true,question:q),true)
+                detail = .care
+                line = "我重新核实一下。只看空间和清理依据，不动文件。"
+            } else {
+                line = "还在核对，结束后我会把结果放到「空间管家」。"
+            }
+        case .spaceReview:
+            pose = "glasses"
+            if model.spaceChecking || model.canAct {detail = .inspection}
+            if model.spaceChecking {
+                model.onSpaceReview?()
+                line = "我还在本机核对。已有保留件、可重建和建议保留的会分开列。"
+            } else if model.canAct {
+                model.onSpaceReview?()
+                line = "我去找保留件、检查缓存和占用。只在本机核对，不会删除文件。"
+            } else {
+                line = "我正在处理上一次操作。等结束后，再叫我「智能复核」吧。"
+            }
+        case .stomach:
+            pose = "glasses"
+            line = model.stomachReady ? StomachEntry.overview(model.stomach) + " 点「恢复预览」核对原位置。" : "暂存记录还未核实，先在窗口里重新读取。"
+            detail = .stomach
+            model.onOpenStomach?()
+        case .undoCleanup:
+            requestUndo()
+            return
+        case .scanSummary:
+            if let menu = model.menu, (0..<300).contains(now.timeIntervalSince(menu.scanned_at)) {
+                reviewed(menu, filter: model.foodFilter)
+            } else {
+                onOpenMenu?(.recommended, false)
+            }
+            return
+        case .musicQuestion, .musicCorrection:
+            pose = "listen"
+            if request == .musicCorrection {
+                line = "知道啦，刚才我猜错了。\n我听不到电脑里的声音。"
+                presence.playback.reset()
+                trackApp(now)
+            } else {
+                line = presence.playback.confirmed(presence.frontApp)
+                    ? "播放器显示正在播放。我听不到声音，也不知道是哪首歌。"
+                    : "我这边没有确认到播放状态，也听不到电脑里的声音。"
+            }
+        }
+        noteTouch()
+        if sleeping { wakeUp() }
+        mindQueue.removeAll { $0.kind == .tick || $0.kind == .touch }
+        if mindRun == .tick || mindRun == .touch { replyMuted = true }
+        bodyToken += 1
+        bodyBusy = false
+        bodyQueue.removeAll()
+        if request != .makeWay, request != .returnHere, let r = roamer, r.edge != nil || r.moving {
+            r.lift()
+            r.settle()
+        }
+        if request != .makeWay && request != .returnHere {
+            perform(pose, seconds: pose == "dance" ? 4 : 2.8, sprite: "joy")
+        }
+        if !byVoice {
+            chat.prompts = suggestions(after:request)
+            chat.remember(line,detail:detail)
+            scheduleHintExpiry()
+            switch request {
+            case .creatorGoal,.care,.spaceReview,.missingCopies,.stomach,.reviewAndUpdates,.storedDetails,.lastInspection:
+                if detail != nil {chat.yieldToWindow()}
+            case .careQuestion:
+                if case .care = detail {chat.yieldToWindow()}
+                if case .goal = detail {chat.yieldToWindow()}
+            default:break
+            }
+        }
+        say(line, seconds: waitingForHand ? 9 : 5, force: true, voice: .reply)
+        if request == .play && !chat.isOpen {
+            bubble.onLineEnd = { [weak self] in
+                guard let self, !Ears.shared.listening, !self.transcribing else { return }
+                self.game.endTurn()
+                self.refresh()
+            }
+        }
+        if byVoice { continueVoice(afterReply: true) }
+    }
+
+    private func requestUndo() {
+        guard model.canAct, !confirm.isVisible else {
+            say("等这次操作结束再撤回吧。", force: true, voice: .reply)
+            return
+        }
+        guard let entry = model.newestEntry else {
+            if (model.status?.stomach.count ?? 0) > 0 {
+                model.onOpenStomach?()
+                say("我先打开「胃里」，核对一下要放回的文件。", force: true, voice: .reply)
+            } else {
+                say("胃里还没有可以撤回的暂存文件。", force: true, voice: .reply)
+            }
+            return
+        }
+        model.spit(entry, batch:true)
+    }
+
+    private func suggestions(after request:CompanionRequest?) -> [String] {
+        if waitingForHand {return ["石头","剪刀","布","不玩了"]}
+        if Date() < offeredHugUntil {return ["好呀","不用了"]}
+        if model.inspectionTask != nil && (model.spaceChecking || model.care.phase == .checking || model.disk.phase == .scanning) {
+            return ["扫描进度","查看扫描结果","停止检查"]
+        }
+        if SFX.meeting {return ["开完会了","只扫描不删除"]}
+        if focusing {return ["计时还剩多久","结束专注","抱抱"]}
+        switch request {
+        case .hand: return ["再来一把","不玩了"]
+        case .gesture: return ["再来一次","击掌","来猜拳"]
+        case .careQuestion(.deeperStored), .storedDetails: return ["查看副本","原件缺失的在哪里","旧更新包观察进度"]
+        case .resources: return ["谁占了内存","查看磁盘变化","换目录继续查"]
+        case .joint: return ["还差多少","帮我分析取舍","停止本轮"]
+        case .creatorGoal: return ["还差多少","查看扫描结果","停止检查"]
+        case .care, .inspectionStatus, .lastInspection: return ["查看扫描结果","深入判断剩余暂存"]
+        case .localInfo(let line) where line.contains("说「计时」"): return ["那就计时","陪我聊聊"]
+        default: return ChatPanel.examples
+        }
+    }
+
+    private func scheduleHintExpiry() {
+        let end:Date
+        if waitingForHand {end=game.expires}
+        else if Date()<offeredHugUntil {end=offeredHugUntil}
+        else {return}
+        chat.expireHints(at:end) { [weak self] in self?.suggestions(after:nil) ?? [] }
+    }
+
+    func refreshBrainLabel(){chat.connected=mindTakes(.chat)}
+
     func openChat() {
-        guard isShown, !chat.isOpen else { return }
+        guard isShown else {return}
+        refreshBrainLabel()
+        if chat.isOpen {chat.refocus();return}
         if sleeping { wakeByTouch() }
         noteTouch()
         card.hide()
         dwellWork?.cancel()
         cancelConversation()
         Mouth.shared.warmUp() // her answer can be said at once
+        if !waitingForHand {bubble.hide()}
+        if let frame = stage.lib.frames(for:"peace").first {
+            chat.portrait = NSImage(cgImage:frame,size:NSSize(width:38,height:38))
+        }
+        chat.prompts = suggestions(after:nil)
         chat.show(beside: spriteOnScreen, screen: screen)
+        scheduleHintExpiry()
         syncPresence()
         updateThought()
         stage.hop()
@@ -2476,6 +3514,8 @@ final class PetController {
     }
 
     private func chatClosed() {
+        if workspace?.key.hasPrefix("chat-")==true {workspace=nil}
+        if activeWorkKey?.hasPrefix("chat-")==true {activeWorkKey=nil}
         syncPresence()
         if Date() >= transientUntil { refresh() } else { updateThought() }
     }
@@ -2515,29 +3555,90 @@ final class PetController {
         noteTouch()
         life.feel(2)
         bond(0.4, "chat", cap: 4)
-        if PetIntent.diskReview(text), let onOpenDisk {
-            if PetIntent.renderReview(text) {
+        if let phase=model.recommendation?.work.phase,phase == .preview || phase == .confirming {model.recommendation=nil}
+        if mindRun == .chat {activeWorkKey=nil}
+        workspace=nil
+        let input=PetIntent(text)
+        if input.local && Date() < offeredHugUntil {
+            switch input.command {
+            case "好", "好的", "好呀", "嗯", "嗯嗯", "要", "想", "来", "好啊", "可以":
+                handle(.gesture(.hug), byVoice: byVoice)
+                return
+            case "不用", "不用了", "不要", "不了":
+                endPlay()
+                offeredHugUntil = .distantPast
+                if !byVoice {
+                    chat.prompts = suggestions(after:nil)
+                    chat.remember("好，我陪你坐一会儿。")
+                }
+                say("好，我陪你坐一会儿。", force: true, voice: .reply)
+                return
+            default: break
+            }
+        }
+        var request=conversation.resolve(input,now:Date(),status:model.status) ??
+            (input.local && focusing ? CompanionRequest.duringFocus(text):nil)
+        if request==nil,input.local,input.declined {request = .localInfo("好，这次不再启动新的检查。")}
+        let relay=input.relays(request)
+        if relay,mindTakes(.chat) {
+            endPlay()
+            chat.setWaiting(true)
+            perform("think",seconds:3.2)
+            let key=(byVoice ? "voice-":"chat-")+UUID().uuidString
+            if input.local {
+                workspace=WorkspaceTurn(model,key:key,request:request)
+            }
+            mindAsk(MindEvent(key:key,text:withClipboardLink(text),kind:.chat))
+            return
+        }
+        if let request, !relay { return handle(request, byVoice:byVoice) }
+        if input.coach,let onOpenCoach {
+            endPlay();onOpenCoach()
+            let message="点「帮我多找点」就能在本机核对，还可以请 DeepSeek 帮你判断。文件由你决定。"
+            if !byVoice {chat.remember(message)}
+            say(message,seconds:5,force:true,voice:.reply)
+            return
+        }
+        if request == nil,let scope=input.shortcut, let onOpenDisk {
+            endPlay()
+            model.diskCriteria = DiskQuery()
+            onOpenDisk(scope)
+            let message:String
+            switch scope {
+            case .cold:message="只看至少 30 天没见活动的大文件，拿不准的我先留着。"
+            case .large:message="我会按占用排列大文件，还能按类型和最近活动筛选。"
+            case .cache:message="我只列出通过核验的缓存，等你确认。"
+            case .frames:message="编译缓存和单帧分开看，成片我会留着。"
+            default:message="我来看看谁占了空间。这次只检查。"
+            }
+            say(message,seconds:4,force:true)
+            return
+        }
+        if request == .spaceReview, let inspection = CareRequest.parse(input) { request = .care(inspection) }
+        if request == .spaceReview && model.canAct {
+            model.nextReviewFocus = CompanionRequest.reviewFocus(text)
+        }
+        if let request { return handle(request, byVoice:byVoice) }
+        endPlay()
+        if let filter=input.menu, let onOpenMenu {
+            onOpenMenu(filter, input.command.hasPrefix("只看"))
+            return
+        }
+        if let scope=input.disk,let onOpenDisk {
+            if scope == .projects {
                 onOpenDisk(.projects)
                 say("我来找渲染帧，咱们对着视频看看。", seconds: 4, force: true)
-            } else if PetIntent.recentWork(text) {
+            } else if scope == .recent {
                 onOpenDisk(.recent)
                 say("我来看看过去一天哪些工作目录写入了大文件。", seconds: 4, force: true)
             } else {
                 onOpenDisk(.all)
-                say("打开磁盘急救啦。可以看看哪些文件占了空间。", seconds: 4, force: true)
+                say("我来看看哪些文件占了空间，这次只检查。", seconds: 4, force: true)
             }
             return
         }
         if let b = brain, b.status == .starting {
             say("（大脑还在启动，等我一下下……）", seconds: 3)
-            return
-        }
-        if mindTakes(.chat) {
-            // Into her brain's queue: before anything she would do by herself.
-            chat.setWaiting(true)
-            perform("think", seconds: 3.2)
-            let key = (byVoice ? "voice-" : "chat-") + UUID().uuidString
-            mindAsk(MindEvent(key: key, text: withClipboardLink(text), kind: .chat))
             return
         }
         localReply(text)
@@ -2553,7 +3654,16 @@ final class PetController {
             reply += "\n（今天的脑力用完啦，明天再陪主人好好聊）"
         }
         if let a = r.act { emote(a) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in self?.say(reply, seconds: 5, force: true) }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else {return}
+            if !self.lastChatByVoice {
+                self.chat.prompts = self.suggestions(after:nil)
+                self.chat.remember(reply)
+            }
+            self.say(reply, seconds: 5, force: true)
+        }
+        localResponse = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
     /// A face or small action, by name (from her brain or her own replies).
@@ -2593,6 +3703,15 @@ final class PetController {
         b.onReplyEnd = { [weak self] err in self?.replyEnded(err) }
         b.onTool = { [weak self] name, args in self?.brainTool(name, args) }
         b.onToolEnd = { [weak self] name, details in self?.brainToolEnd(name, details) }
+        b.onWorkspace = { [weak self] json,answer in
+            guard let self,let turn=self.workspace,self.activeWorkKey==turn.key,self.mindRun == .chat,
+                  self.isShown,!self.mindAborting,self.mindTakes(.chat),self.brain?.turn?.local()==true else{answer(nil);return}
+            turn.query(json,model:self.model){ [weak self,weak turn] result in
+                guard let self,let turn,self.workspace===turn,self.isShown,!self.mindAborting,
+                      self.mindTakes(.chat),turn.valid(self.model) else{answer(nil);return}
+                answer(result)
+            }
+        }
         b.onLocalRequest = { [weak self] name, argument in self?.localRequest(name, argument) }
         b.onConfirm = { [weak self] id, title, msg in self?.brainAsks(id: id, title: title, message: msg) }
     }
@@ -2607,8 +3726,11 @@ final class PetController {
     }
 
     private func replyStarted() {
+        lastAnswerText = ""
         thinking = false
+        spontaneousLine = ""
         tagStream = TagStream()
+        replyWording = Persona.Wording()
         replySpoken = false
         // Musing by herself while you are busy (or writing her diary): she acts, but says nothing.
         replyMuted = !isShown || (mindRun == .tick && !speechWelcome()) || mindRun == .diary
@@ -2639,8 +3761,19 @@ final class PetController {
 
     /// Her words as they arrive: the bubble opens with the first real word
     /// (a reply of only tags is silent).
-    private func speak(_ t: String) {
+    private func speak(_ raw: String) {
         guard !replyMuted, isShown else { return }
+        let t = replyWording.feed(raw)
+        // Check the complete unsolicited line before either the bubble or TTS sees it.
+        if mindRun != .chat {
+            spontaneousLine += t
+            return
+        }
+        if !lastChatByVoice {lastAnswerText += t.prefix(max(0,4000-lastAnswerText.count))}
+        speakChecked(t)
+    }
+
+    private func speakChecked(_ t: String) {
         guard replySpoken else {
             let s = String(t.drop(while: { $0.isWhitespace || $0.isNewline }))
             guard !s.isEmpty else { return }
@@ -2668,7 +3801,7 @@ final class PetController {
     /// at night. Never over a call (another app has the microphone), while she
     /// listens to you, asleep, or with 声音 switched off.
     private func mouthWants(_ level: Mouth.Level) -> Bool {
-        guard level != .never, Mouth.shared.ready, SFX.on, isShown, !sleeping,
+        guard level != .never, Mouth.shared.ready, SFX.on, !SFX.meeting, isShown, !sleeping,
               !Ears.shared.listening, !transcribing else { return false }
         if level == .chatter {
             // …and not every minute: small talk out loud at most every 45 seconds.
@@ -2724,10 +3857,10 @@ final class PetController {
     /// The first time you talked to her by voice and she answered in writing:
     /// would you like to hear her? Asked once.
     private func offerMouth() {
-        guard Mouth.available, !Mouth.shared.modelReady, !Mouth.offered, !Mouth.shared.downloading, isShown, !confirm.isVisible else { return }
+        guard Mouth.available, !Mouth.shared.modelReady, !Mouth.offered, !Mouth.shared.installer.downloading, isShown, !confirm.isVisible else { return }
         Mouth.offered = true
         confirm.ask(title: "要我开口回答你吗？",
-                    message: "下载一个声音模型（Kokoro，约 140 MB，只下一次），我就能在这台 Mac 上把话说出来：不上传、不花钱。以后在「设置 → 她的声音」里随时能关。",
+                    message: "下载一个声音模型（Kokoro，约 140 MB，只下一次），我就能在这台 Mac 上把话说出来：不上传、不花钱。以后在「设置 → 声音与语音」里随时能关。",
                     beside: spriteOnScreen, screen: screen, yes: "好呀，下载", no: "先不用") { [weak self] yes in
             if yes { self?.installMouth() }
         }
@@ -2744,19 +3877,13 @@ final class PetController {
             say("主人，听得到我说话吗？", seconds: 4, force: true, voice: .alert)
             return
         }
-        if Mouth.shared.downloading {
+        if Mouth.shared.installer.downloading {
             say("声音还在下载呢，等一下下～", seconds: 3, force: true)
             return
         }
         say("好，我去练练嗓子～（要下一两分钟）", seconds: 4, force: true)
         noteEvent("开始下载声音模型")
-        var shown = 0
-        Mouth.shared.download(progress: { [weak self] p in
-            let pct = Int(p * 100)
-            guard pct >= shown + 25, pct < 100 else { return }
-            shown = pct / 25 * 25
-            self?.say("声音下载了 \(shown)%…", seconds: 2.5)
-        }, done: { [weak self] ok in
+        Mouth.shared.installer.download(progress: downloadProgress("声音"), done: { [weak self] ok in
             guard let self = self else { return }
             if ok {
                 Mouth.mode = .replies
@@ -2765,7 +3892,7 @@ final class PetController {
                 self.say("啊——啊——主人，听得到我说话吗？以后我回你话就念出来～", seconds: 6, force: true, voice: .alert)
                 self.noteEvent("能开口说话了：回主人话的时候会念出来")
             } else {
-                self.say("声音没下载下来……网络好了在「设置 → 她的声音」里再试试", seconds: 5, force: true)
+                self.say("声音没下载下来……网络好了在「设置 → 声音与语音」里再试试", seconds: 5, force: true)
             }
         })
     }
@@ -2807,28 +3934,40 @@ final class PetController {
 
     private func replyEnded(_ err: String?) {
         for p in tagStream.finish() { replyPiece(p) }
+        if !spontaneousLine.isEmpty, !mindAborting, !replyMuted, isShown, !quiet, !waitingForHand,
+           (err ?? "").isEmpty, !PlayerActivity.mentionsPlayback(spontaneousLine) {
+            speakChecked(spontaneousLine)
+        }
+        spontaneousLine = ""
         if mouthLive { mouthFlush() }
         mouthLive = false
         let kind = mindRun
+        let active=activeWorkKey
+        activeWorkKey=nil
+        webSource=nil
         mindRun = nil
         thinking = false
         agendaRequest = nil
         cityRequest = nil
         stopWebSearch()
+        if kind == .chat, !lastChatByVoice, !mindAborting, replySpoken, (err ?? "").isEmpty {
+            chat.remember(lastAnswerText)
+        }
+        if let turn=workspace,turn.key==active {
+            if kind == .chat,replySpoken,!mindAborting,isShown,(err ?? "").isEmpty,
+               !confirm.isVisible,let view=turn.finish(model) {
+                onWorkspace?(view)
+                chat.yieldToWindow()
+            }
+            workspace=nil
+        }
+        lastAnswerText = ""
         if kind == .chat, lastChatByVoice, replySpoken, err == nil || err == "", !Mouth.shared.modelReady {
             lastChatByVoice = false
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.offerMouth() }
         }
         // A voice conversation: when she has finished answering, she listens again.
-        if kind == .chat, voiceTalk, replySpoken, Self.followUpOn, SFX.on, Mouth.mode != .off,
-           !mindAborting, !quiet, err == nil || err == "", followUps < 8 {
-            followUpDue = true
-            if !Mouth.shared.speaking {
-                scheduleFollowUp(after: 0.6)
-            } // else: when her voice stops (mouthMoving)
-        } else if kind == .chat {
-            voiceTalk = false
-        }
+        if kind == .chat { continueVoice(afterReply: replySpoken && !mindAborting && (err ?? "").isEmpty) }
         if kind == .chat || kind == nil { chat.setWaiting(false) }
         let aborted = mindAborting
         mindAborting = false
@@ -2854,30 +3993,14 @@ final class PetController {
         switch name {
         case "pet_emote":
             if let a = args["action"] as? String { emote(a) }
-        case "pet_scan":
-            if model.busy == .none { model.scan() }
-        case "pet_menu", "pet_status":
+        case "pet_workspace", "pet_status":
             perform("think", seconds: 2.4)
         case "pet_remember":
             perform("write", seconds: 2.8) // she writes it down on her order board
-        case "pet_note":
-            let text = String((args["text"] as? String ?? "").prefix(80)).trimmingCharacters(in: .whitespacesAndNewlines)
-            let minutes = min(240, max(1, (args["minutes"] as? NSNumber)?.doubleValue ?? 30))
-            guard !text.isEmpty, isShown else { break }
-            perform("write", seconds: 2.2, sprite: "think")
-            Voice.shared.sound("pi")
-            notes.add(text, minutes: minutes, near: headOnScreen, screen: screen)
-            noteEvent("给主人贴了一张便利贴：\(text)")
-        case "pet_diary":
-            perform("write", seconds: 3, sprite: "think")
-            noteEvent("写了今天的日记")
+        case "pet_note","pet_diary","pet_agenda","pet_add_event":
+            perform("write",seconds:2.4,sprite:"think")
         case "pet_invent":
-            perform("think", seconds: 2.4)
-            if let n = args["name"] as? String { noteEvent("发明了一个新反应「\(String(n.prefix(16)))」") }
-        case "pet_agenda":
-            perform("write", seconds: 2.4, sprite: "think")
-        case "pet_add_event":
-            perform("write", seconds: 2.4, sprite: "think")
+            perform("think",seconds:2.4)
         case "pet_search":
             // Looking it up on the web: the magnifier comes out until the answer is back.
             webSearching = true
@@ -2886,8 +4009,7 @@ final class PetController {
         case "pet_read_url":
             webSearching = true
             perform("read", seconds: 40, sprite: "think")
-        case "pet_eat_request":
-            perform("drool", seconds: 2.4, sprite: "wait")
+
         default:
             break
         }
@@ -2895,11 +4017,24 @@ final class PetController {
 
     /// A tool of her brain finished.
     private func brainToolEnd(_ name: String, _ details: [String: Any]) {
-        guard name == "pet_search" || name == "pet_read_url" else { return }
-        let q = (details["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !q.isEmpty { noteEvent("上网查了「\(String(q.prefix(30)))」") }
-        if let u = details["url"] as? String, let host = URL(string: u)?.host { noteEvent("读了主人给的链接（\(host)）") }
-        stopWebSearch()
+        if name=="pet_search" || name=="pet_read_url" {stopWebSearch()}
+        guard !mindAborting,activeWorkKey != nil,isShown else{return}
+        switch name {
+        case "pet_note":
+            guard let (text,minutes)=Brain.Turn.note(details) else{return}
+            notes.add(text,minutes:minutes,near:headOnScreen,screen:screen)
+            Voice.shared.sound("pi")
+            noteEvent("给主人贴了一张便利贴")
+        case "pet_diary":
+            if details["saved"] as? Bool==true {noteEvent("写了今天的日记")}
+        case "pet_invent":
+            if let n=details["name"] as? String {noteEvent("发明了一个新反应「\(String(n.prefix(16)))」")}
+        case "pet_search":
+            if let q=details["query"] as? String,!q.isEmpty{noteEvent("上网查了「\(String(q.prefix(30)))」")}
+        case "pet_read_url":
+            if let u=details["url"] as? String,let host=URL(string:u)?.host{noteEvent("读了主人给的链接（\(host)）")}
+        default:break
+        }
     }
 
     private func stopWebSearch() {
@@ -2914,6 +4049,11 @@ final class PetController {
         switch name {
         case "dustkeeper.memory":
             return MemoryBook.shared.context()
+        case "dustkeeper.online":
+            guard isShown,!mindAborting,mindRun == .chat,activeWorkKey != nil,let webSource,
+                  mindTakes(.chat),let turn=brain?.turn,
+                  turn.web(argument,given:webSource,limit:BrainConfig.spendingLimit,spent:BrainConfig.spentToday) else{return nil}
+            return "ok"
         case "dustkeeper.remember":
             guard isShown, mindRun == .chat, !mindAborting,
                   let record = try? JSONDecoder().decode([String: String].self, from: Data(argument.utf8)),
@@ -2926,7 +4066,7 @@ final class PetController {
             setCity(argument, quietly: true)
             return "ok"
         case "dustkeeper.agenda":
-            guard isShown, mindRun == .chat, !mindAborting, let days = agendaRequest else { return nil }
+            guard isShown,mindRun == .chat,!mindAborting,activeWorkKey != nil,brain?.turn?.local()==true,let days=agendaRequest else { return nil }
             agendaRequest = nil
             return Agenda.shared.summary(days: days)
         default:
@@ -2946,40 +4086,7 @@ final class PetController {
             brainAddsEvent(id: id, data: data)
             return
         }
-        guard title == "dustkeeper.eat", model.canAct,
-              let ids = try? JSONDecoder().decode([String].self, from: data), (1...6).contains(ids.count),
-              Set(ids).count == ids.count, let snapshot = model.menu?.snapshot_id else {
-            b.answerConfirm(id: id, yes: false)
-            return
-        }
-        let chosen = model.candidates.filter { ids.contains($0.id) }
-        guard chosen.count == ids.count else {
-            b.answerConfirm(id: id, yes: false)
-            return
-        }
-        let lines = chosen.map { c in
-            let name = short(c.title.components(separatedBy: .newlines).joined(separator: " "), 13)
-            return "· \(name)　\(Fmt.bytes(c.bytes)) · \(Fmt.tierName(c.tier))"
-        }
-        let total = chosen.reduce(Int64(0)) { $0 + $1.bytes }
-        confirm.ask(title: "把 \(ids.count) 样放进胃里，共 \(Fmt.bytes(total))？",
-                    message: (lines + ["", model.retention]).joined(separator: "\n"),
-                    beside: spriteOnScreen, screen: screen, yes: "放进胃里", no: "先别吃", focus: false) { [weak self] yes in
-            guard let self, self.isShown, b.status == .busy, self.model.canAct,
-                  self.model.menu?.snapshot_id == snapshot,
-                  chosen.allSatisfy(self.model.candidates.contains) else {
-                b.answerConfirm(id: id, yes: false)
-                return
-            }
-            b.answerConfirm(id: id, yes: yes)
-            if yes {
-                self.noteEvent("主人同意暂存菜单里的 \(ids.count) 样")
-                self.model.eat(ids: ids)
-            } else if self.confirm.tapped {
-                self.model.ignore(ids: ids)
-                self.perform("pout", seconds: 2.4, sprite: "disappointed")
-            }
-        }
+        b.answerConfirm(id:id,yes:false)
     }
 
     // MARK: - the AI in charge
@@ -3004,7 +4111,7 @@ final class PetController {
     /// Whether her brain decides what she does now: you gave her one, let it
     /// lead, today's budget is not spent, and nothing she began by herself just failed.
     var mindInCharge: Bool {
-        BrainConfig.enabled && BrainConfig.autonomy && brainAlive && !BrainConfig.overBudget && Date() >= mindPausedUntil
+        BrainConfig.enabled && !BrainConfig.manualUncapped && BrainConfig.autonomy && brainAlive && !BrainConfig.overBudget && Date() >= mindPausedUntil
     }
 
     /// Whether her brain takes this moment. Leading, it takes them all;
@@ -3012,7 +4119,7 @@ final class PetController {
     private func mindTakes(_ kind: MindEvent.Kind) -> Bool {
         guard BrainConfig.enabled, brainAlive, !BrainConfig.overBudget else { return false }
         if kind == .chat { return true }
-        guard Date() >= mindPausedUntil else { return false }
+        guard !BrainConfig.manualUncapped,Date() >= mindPausedUntil else { return false }
         if kind == .life && !BrainConfig.proactive { return false }
         if BrainConfig.autonomy { return true }
         guard kind == .life, !quiet, !chat.isOpen, Date().timeIntervalSince(lastBrainEvent) > 20 * 60 else { return false }
@@ -3104,20 +4211,23 @@ final class PetController {
         mindQueue.remove(at: i)
         writeNow()
         let direct = e.text.components(separatedBy: "\n（主人剪贴板里的链接").first ?? ""
-        agendaRequest = e.kind == .chat ? PetIntent.agendaDays(direct) : nil
-        cityRequest = e.kind == .chat ? direct : nil
+        let personal=e.kind == .chat && PetIntent.isLocalCommand(direct)
+        agendaRequest=personal ? PetIntent.agendaDays(direct):nil
+        cityRequest=personal ? direct:nil
         var message = e.message
-        if e.kind == .chat, PetIntent.continuesYesterday(e.text),
+        if personal,PetIntent.continuesYesterday(direct),
            let date = Calendar.current.date(byAdding: .day, value: -1, to: now),
            let diary = try? String(contentsOf: Diary.file(for: Life.today(date)), encoding: .utf8) {
             message += "\n【昨天的日记摘录，仅作回忆】\n" + diary.suffix(400)
         }
-        guard b.ask(message) else {
+        guard b.ask(message,userRequested:e.kind == .chat) else {
             agendaRequest = nil
             cityRequest = nil
             if e.kind == .chat { chat.setWaiting(false); localReply(e.text) }
             return
         }
+        webSource=e.kind == .chat ? e.text:nil
+        activeWorkKey=e.key
         mindRun = e.kind
         if e.kind == .touch { lastTouchAsk = now }
         thinking = true
@@ -3135,7 +4245,7 @@ final class PetController {
         lastTick = Date()
         let ranges: [ClosedRange<Double>] = [6...9, 3...5, 1.5...3]
         var gap = Double.random(in: ranges[min(2, max(0, BrainConfig.liveliness))]) * 60
-        if BrainConfig.spentToday > BrainConfig.dailyBudget * 0.7 { gap *= 2 } // keep some for talking with you
+        if let limit=BrainConfig.spendingLimit,BrainConfig.spentToday > limit * 0.7 { gap *= 2 } // keep some for talking with you
         nextTickGap = gap
         mindAsk(MindEvent(key: "tick", text: speechWelcome() ? "（可以说一句）" : "（别说话）", kind: .tick))
     }
@@ -3166,7 +4276,7 @@ final class PetController {
             case "sound":
                 if let a = arg, BodyTag.sounds.contains(a) { bodyQueue.append(.sound(a)) }
             case "thought":
-                if let a = arg, !a.isEmpty { bodyQueue.append(.thought(String(a.prefix(3)))) }
+                if let a = arg, !a.isEmpty { bodyQueue.append(.thought(String(Persona.wording(a).prefix(3)))) }
             case "wait": bodyQueue.append(.wait(min(6, max(0.3, arg.flatMap { Double($0) } ?? 1.5))))
             case "do":
                 // A reaction she made up: its tags join the queue, its words are said with hers.
@@ -3212,11 +4322,16 @@ final class PetController {
         }
         switch bodyQueue.removeFirst() {
         case .pose(let name, let secs):
+            if name == "music", mindRun != .chat, !presence.playback.confirmed(presence.frontApp) {
+                next(0)
+                return
+            }
             noteAct(name)
             if let r = roamer, !r.moving { r.standUp() }
             transient(name, seconds: secs)
             next(secs * 0.92)
         case .move(let kind, let arg):
+            guard (!isPinned && courtesy == nil && !focusing && !waitingForHand) || kind == "nap" else { next(0); return }
             noteAct(arg.map { "\(kind):\($0)" } ?? kind)
             guard let r = roamer, !r.moving else { next(0); return }
             move(r, kind, arg) { next(kind == "go" || kind == "swim" ? 0.8 : 0.15) }
@@ -3258,6 +4373,7 @@ final class PetController {
     private func move(_ r: Roamer, _ kind: String, _ arg: String?, then: @escaping () -> Void) {
         let settled: () -> Void = { [weak self] in
             self?.savePosition()
+            if kind == "walk" || kind == "run" || kind == "come" { self?.refresh() }
             then()
         }
         switch kind {
@@ -3314,7 +4430,7 @@ final class PetController {
             }
         }
         let w = words.trimmingCharacters(in: .whitespacesAndNewlines)
-        if talk, !w.isEmpty { say(w, seconds: 3) }
+        if talk, !w.isEmpty, !PlayerActivity.mentionsPlayback(w) { say(w, seconds: 3) }
     }
 
     private func noteAct(_ a: String) {
@@ -3324,6 +4440,8 @@ final class PetController {
 
     /// Where she is, for her brain (no app names).
     private func whereText() -> String {
+        if roamer?.chosenSeat == true { return "坐在主人挑的窗口上沿，窗口移动时一起走" }
+        if isPinned { return "固定在主人选的位置，只做原地动作" }
         guard let r = roamer else { return "在屏幕上" }
         switch r.edge {
         case .top?: return "抓着屏幕最上边吊着，腿在晃"
@@ -3349,6 +4467,7 @@ final class PetController {
     /// brain before every reply. The app you use goes in only as a kind.
     func writeNow() {
         lastNowWrite = Date()
+        trackApp(lastNowWrite)
         let s = model.status
         let f = DateFormatter()
         f.locale = Locale(identifier: "zh_CN")
@@ -3374,18 +4493,19 @@ final class PetController {
         if presence.frontIsFullscreen { master += "（全屏）" }
         if inEvent { master += "（正在做日程里的一件事，别打扰）" }
         var menuText = "还没找过"
-        var stomachText = "空的"
+        var stomachText = model.status == nil ? "暂未核实" : "空的"
         var diskFree = "?"
         if let s = s {
             if s.menu.exists {
                 let meal = s.totals("meal"), snack = s.totals("snack"), maybe = s.totals("maybe")
                 if meal.count + snack.count + maybe.count == 0 {
-                    menuText = "空的（电脑很干净）"
+                    menuText = "本次检查的范围内没有匹配项"
                 } else {
                     menuText = "正餐 \(meal.count) 样（\(Fmt.bytes(meal.bytes))）、零食 \(snack.count) 样、看不准的 \(maybe.count) 样"
                 }
             }
-            if s.stomach.count > 0 { stomachText = "\(s.stomach.count) 样（\(Fmt.bytes(s.stomach.bytes))）" }
+            if s.stomach.unavailable == true || model.stomachError != nil { stomachText = "暂存记录暂时不可用" }
+            else if s.stomach.count > 0 { stomachText = "\(s.stomach.count) 样（\(Fmt.bytes(s.stomach.bytes))）" }
             diskFree = Fmt.bytes(model.diskFree ?? s.disk.free)
         }
         var obj: [String: Any] = [:]
@@ -3399,7 +4519,6 @@ final class PetController {
         obj["energy"] = Int(e)
         obj["energyText"] = energyText
         obj["moodText"] = moodText
-        obj["treatsToday"] = s?.treats_today ?? 0
         obj["relation"] = life.tierName
         obj["daysTogether"] = life.daysTogether
         obj["masterText"] = master
@@ -3407,7 +4526,7 @@ final class PetController {
         obj["stomachText"] = stomachText
         obj["diskFree"] = diskFree
         obj["recent"] = recent
-        obj["look"] = "全身，在桌面上到处走"
+        obj["look"] = isPinned ? "固定位置" : "在桌面上"
         obj["where"] = whereText()
         obj["recentActs"] = recentActs
         obj["inventions"] = Repertoire.names()
@@ -3422,8 +4541,8 @@ final class PetController {
         switch k {
         case .code: return "在写代码"
         case .terminal: return "在用终端"
-        case .video: return "在看视频"
-        case .music: return "在听歌"
+        case .video: return "打开了视频应用，播放状态未知"
+        case .music: return "前台播放器报告正在播放，无法判断音频内容"
         case .chat: return "在和别人聊天"
         case .design: return "在画图、做设计"
         case .office: return "在写文档"
@@ -3437,6 +4556,7 @@ final class PetController {
 
     /// Walks sideways a little, facing the way she goes, staying on screen.
     private func stroll(by dx: CGFloat) {
+        guard !isPinned, courtesy == nil, !focusing, !waitingForHand else { return }
         if let r = roamer {
             guard !dragging, !r.moving, !sleeping else { return }
             card.hide()
@@ -3480,6 +4600,7 @@ final class PetController {
         }
     }
 
+    #if CLOSEOUT_TESTS
     // MARK: - debug
 
     /// Facts for the debug channel's snapshot.
@@ -3490,8 +4611,9 @@ final class PetController {
         d["mood"] = String(format: "%.1f", life.mood)
         d["affection"] = String(format: "%.1f", life.affection)
         d["tier"] = life.tierName
-        d["thought"] = thoughtShown ?? ""
+        d["thought"] = stage.mealPrompt?.title ?? thoughtShown ?? ""
         d["app"] = appKind.rawValue
+        d["pinned"] = isPinned ? "yes" : "no"
         d["quiet"] = quiet ? "yes" : "no"
         d["mouth"] = "mode=\(Mouth.mode.rawValue) ready=\(Mouth.shared.ready) speaking=\(Mouth.shared.speaking) micInUse=\(Mouth.micInUse) sfx=\(SFX.on) alert=\(mouthWants(.alert)) reply=\(mouthWants(.reply)) chatter=\(mouthWants(.chatter)) tone=\(Mouth.tone)"
         let ag = Agenda.shared
@@ -3529,7 +4651,7 @@ final class PetController {
         case "crumbs": stage.crumbs(8, symbols: arg.isEmpty ? nil : arg.split(separator: ",").map(String.init))
         case "plus": stage.floatText(arg.isEmpty ? "+2.6 GB" : arg)
         case "thought": stage.thought(arg.isEmpty ? nil : arg)
-        case "badge": stage.badge(Int(arg) ?? 3)
+        case "badge": updateThought(force: true)
         case "search": stage.searching(arg != "off")
         case "card": showCard(seconds: 30)
         case "pat", "touch": touch(arg.isEmpty ? "head" : arg)
@@ -3612,4 +4734,5 @@ final class PetController {
         default: break
         }
     }
+    #endif
 }

@@ -1,0 +1,4 @@
+584fab7e0a2e5efc2655fcf181f5949bf2fb506fbec0994c042cdf57b3ed277b  include/sherpa-onnx/c-api/c-api.h
+0181c2458590a90540a64ec218a78c9a4879f55747349253e54fa97d0d8de7eb  lib/libonnxruntime.dylib
+fcc5cc47eda39e6726ac865cd202db4febb9fc35669733517dc39d4d3c59c30c  lib/libsherpa-onnx-c-api.dylib
+88062c74dd3d9b15b41d9a432c2e34c85b770e89c0ed4b00bfa0d6b35eb2c199  lib/libsherpa-onnx-cxx-api.dylib

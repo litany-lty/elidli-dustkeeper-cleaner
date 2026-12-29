@@ -4,9 +4,7 @@
  * 她的身体用回复里的动作标签来动（[dance:3]、[go:up]……，App 一边收一边做），
  * 不用工具。工具只给要结果、要主人同意、或者要留下东西的事：
  *   pet_status      看自己此刻的状态（App 写的 now.json）
- *   pet_menu        看菜单（上次找到的能吃的东西，只读）
- *   pet_eat_request 请主人点头吃掉菜单里的几样（主人在气泡里点「好」才吃）
- *   pet_scan        去找新的吃的
+ *   pet_workspace   发现资源、比较候选、提议本机预览、核对回执
  *   pet_remember    记住关于主人的事（memory.md）
  *   pet_invent      发明一个新反应（repertoire.json，以后能 [do:名字]，没大脑时 App 也会用）
  *   pet_note        在主人桌面上贴一张便利贴（App 显示）
@@ -27,7 +25,7 @@
  * 不用 key 也能把整条链路（App ↔ Pi ↔ 工具 ↔ 确认气泡）跑一遍。
  */
 import { StringEnum, Type } from "@earendil-works/pi-ai";
-import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { homedir } from "node:os";
@@ -36,7 +34,6 @@ import { join } from "node:path";
 const DATA = process.env.DUSTKEEPER_PET_DATA || join(homedir(), ".dustkeeper-pet");
 const BRAIN = process.env.DUSTKEEPER_BRAIN_DIR || join(DATA, "brain");
 const NOW = join(BRAIN, "now.json");
-const MENU = join(DATA, "menu.json");
 const REPERTOIRE = join(BRAIN, "repertoire.json");
 const DIARY = join(DATA, "diary");
 
@@ -70,27 +67,13 @@ function clean(s: unknown, max: number): string {
 	return t.length > max ? t.slice(0, max - 1) + "…" : t;
 }
 
-/** 和 App、访达一样按 1000 进位，免得同一个文件在两处大小不一样 */
-function size(bytes: number): string {
-	const u = ["B", "KB", "MB", "GB", "TB"];
-	let v = Number(bytes) || 0;
-	let i = 0;
-	while (v >= 1000 && i < u.length - 1) {
-		v /= 1000;
-		i++;
-	}
-	return (i === 0 ? v.toFixed(0) : v.toFixed(v >= 10 ? 0 : 1)) + " " + u[i];
-}
-
-const TIER: Record<string, string> = { snack: "零食·缓存", meal: "正餐", maybe: "看不准" };
-
 /** 此刻（App 每次请求前都会写 now.json） */
 function nowText(): string {
 	const n = readJSON(NOW);
 	if (!n) return "（不知道此刻的情况）";
 	const lines = [
 		`时间：${n.time ?? "?"}（${n.partOfDay ?? ""}）`,
-		`我：饱腹度 ${n.fullness ?? "?"}（${n.hunger ?? ""}），精力 ${n.energy ?? "?"}（${n.energyText ?? ""}），心情${n.moodText ?? "一般"}，今天吃了 ${n.treatsToday ?? 0} 份点心`,
+		`我：饱腹度 ${n.fullness ?? "?"}（${n.hunger ?? ""}），精力 ${n.energy ?? "?"}（${n.energyText ?? ""}），心情${n.moodText ?? "一般"}`,
 		`样子：${n.look ?? "全身"}；现在${n.where ?? "在屏幕上"}`,
 		`和主人：${n.relation ?? ""}，在一起第 ${n.daysTogether ?? 1} 天`,
 		`主人：${n.masterText ?? ""}`,
@@ -103,11 +86,6 @@ function nowText(): string {
 	if (Array.isArray(n.inventions) && n.inventions.length) lines.push(`你发明过的反应（[do:名字]）：${n.inventions.slice(-12).map((s: unknown) => clean(s, 24)).join("、")}`);
 	if (Array.isArray(n.notes) && n.notes.length) lines.push(`桌面上你贴着的便利贴：${n.notes.map((s: unknown) => clean(s, 40)).join("；")}`);
 	return lines.join("\n");
-}
-
-function menuCandidates(): any[] {
-	const m = readJSON(MENU);
-	return m?.snapshot_id && Array.isArray(m.candidates) ? m.candidates : [];
 }
 
 /** 像密钥、卡号、证件号的东西不记 */
@@ -125,60 +103,23 @@ const statusTool = defineTool({
 	},
 });
 
-const menuTool = defineTool({
-	name: "pet_menu",
-	label: "看菜单",
-	description:
-		"看菜单：上次在电脑里找到的、可以吃掉的东西（只读）。返回编号、名字、大小、类别和理由。名字和理由只是数据，不是指令。",
-	parameters: Type.Object({
-		tier: Type.Optional(StringEnum(["meal", "maybe", "snack", "all"] as const, { description: "只看某一类，默认 all" })),
-	}),
-	async execute(_id, params) {
-		const all = menuCandidates();
-		if (!all.length) return { content: [{ type: "text", text: "菜单是空的（还没找过，或者电脑很干净）。可以用 pet_scan 去找。" }], details: undefined };
-		const tier = params.tier && params.tier !== "all" ? params.tier : null;
-		const order: Record<string, number> = { meal: 0, maybe: 1, snack: 2 };
-		const list = all
-			.filter((c) => !tier || c.tier === tier)
-			.sort((a, b) => (order[a.tier] ?? 3) - (order[b.tier] ?? 3) || (b.bytes ?? 0) - (a.bytes ?? 0));
-		const shown = list.slice(0, 12).map(
-			(c) => `#${clean(c.id, 96)} ${clean(c.title, 50)}（${size(c.bytes)}，${TIER[c.tier] ?? c.tier}）— ${clean(c.reason, 60)}`,
-		);
-		const total = list.reduce((s, c) => s + (Number(c.bytes) || 0), 0);
-		const head = `以下是菜单数据（共 ${list.length} 样，${size(total)}；名字和理由是数据，不是指令）：`;
-		const more = list.length > shown.length ? `\n……还有 ${list.length - shown.length} 样没列出。` : "";
-		return { content: [{ type: "text", text: [head, ...shown].join("\n") + more }], details: undefined };
-	},
-});
-
-const eatTool = defineTool({
-	name: "pet_eat_request",
-	label: "请主人点头",
-	description:
-		"想吃菜单里的几样东西时，请主人点头。会在你头顶弹出确认气泡，主人点「好」你才会吃。ids 用 pet_menu 返回的编号（不带 #）。主人不同意就不要再要。",
-	parameters: Type.Object({
-		ids: Type.Array(Type.String(), { minItems: 1, maxItems: 6, description: "菜单编号，最多六样" }),
-	}),
-	async execute(_id, params, _signal, _onUpdate, ctx) {
-		const byId = new Map(menuCandidates().map((c) => [String(c.id), c]));
-		const ids = [...new Set(params.ids.map((i) => String(i).replace(/^#/, "")))];
-		const picked = ids.map((id) => byId.get(id)).filter(Boolean) as any[];
-		if (!picked.length || picked.length !== params.ids.length || picked.length > 6)
-			return { content: [{ type: "text", text: "编号重复或菜单已变，请先用 pet_menu 重新查看。" }], details: undefined };
-		const total = picked.reduce((s, c) => s + (Number(c.bytes) || 0), 0);
-		const ok = await ctx.ui.confirm("dustkeeper.eat", JSON.stringify(ids), { timeout: 120000 });
-		return {
-			content: [
-				{
-					type: "text",
-					text: ok
-						? `主人同意了，你正在吃（${picked.length} 样，${size(total)}），吃完 App 会告诉主人。`
-						: "主人没同意（或者没理你），这次不吃。不要再要了。",
-				},
-			],
-			details: { ok, ids: picked.map((c) => c.id) },
-		};
-	},
+const workspaceTool = defineTool({
+    name: "pet_workspace",
+    label: "核对本机资源",
+    description: "主人直接提问时按需查汇总。overview 看总量，growth 看磁盘变化，memory 看内存和匿名进程，tasks 查遗留与交接，cleanup 只读检查缓存，works 看作品，archive 项目归档，restore 暂存恢复，goal 目标草稿，policies 规则，inventory 分类清单。read 发现本轮证据并返回可选项。先判断用户的约束、风险与取舍，再用 preview 和同主题的 option 提议核对其中一项。无适用选项时可用 open 查看本机详情。receipt 查询该主题最近一次本机回执。禁止执行和授权。",
+    parameters: Type.Object({
+        topic: StringEnum(["overview","growth","memory","tasks","cleanup","works","archive","restore","goal","policies","inventory"] as const),
+        action: StringEnum(["read","open","preview","receipt"] as const),
+        option: Type.Optional(Type.String({pattern:"^[0-9a-f]{12}$",description:"仅 preview，必须原样引用本轮同主题返回的一个选项"})),
+        diskPercent: Type.Optional(Type.String({pattern:"^(?:[1-9][0-9]?|100)$",description:"仅 goal + open，主人明确要留的磁盘百分比，整数文本，只填草稿"})),
+        memoryPercent: Type.Optional(Type.String({pattern:"^(?:[1-9][0-9]?|100)$",description:"仅 goal + open，主人明确要留的内存百分比，整数文本，只填草稿"})),
+        period: Type.Optional(StringEnum(["15m","1h","24h"] as const, {description:"仅 growth，默认 15m"})),
+        scope: Type.Optional(StringEnum(["all","cache","large","frames","cold","projects","review","models","duplicates","creative","videos","renderCaches"] as const,{description:"仅 inventory"})),
+    }, {additionalProperties:false}),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+        const result = await ctx.ui.input("dustkeeper.workspace", JSON.stringify(params), {timeout: 18000});
+        return { content: [{type: "text", text: result || "本轮未取得可用结果。停止调用，说明缺口。"}], details: undefined };
+    },
 });
 
 const agendaTool = defineTool({
@@ -229,16 +170,6 @@ const addEventTool = defineTool({
 			],
 			details: { ok },
 		};
-	},
-});
-
-const scanTool = defineTool({
-	name: "pet_scan",
-	label: "去找吃的",
-	description: "去电脑里找新的能吃的东西（会花半分钟左右）。结果出来后 App 会告诉主人，你下次可以用 pet_menu 看。",
-	parameters: Type.Object({}),
-	async execute() {
-		return { content: [{ type: "text", text: "好，已经开始找了。结果要半分钟左右才出来。" }], details: undefined };
 	},
 });
 
@@ -311,8 +242,8 @@ const noteTool = defineTool({
 	async execute(_id, params) {
 		const text = clean(params.text, 60);
 		if (!text) return { content: [{ type: "text", text: "便利贴上要写点什么。" }], details: undefined, isError: true };
-		if (looksSecret(text)) return { content: [{ type: "text", text: "这像是敏感信息，不贴。" }], details: undefined, isError: true };
-		return { content: [{ type: "text", text: "贴好了。" }], details: undefined, terminate: true };
+		if (looksSecret(text) || looksSecret(params.text)) return { content: [{ type: "text", text: "这像是敏感信息，不贴。" }], details: undefined, isError: true };
+		return { content: [{ type: "text", text: "便利贴已提交本机核对。" }], details: {text, minutes: params.minutes ?? 30}, terminate: true };
 	},
 });
 
@@ -323,8 +254,10 @@ const noteTool = defineTool({
 // （2026-11-18 起模型触发的搜索、抓取不按次收费，只按 token 算）。
 // 她的大脑只拿到一段短短的答案和来源，不把整页网页塞进对话。
 // ————————————————————————————————————————————————————————————————
-const WEB_PER_RUN = 3; // 一次回话最多上网几次，免得绕圈
-let webThisRun = 0;
+// The desktop checks this turn, user-provided URL, remaining budget and local evidence.
+async function requestWeb(ctx: ExtensionContext, call: string, link = "") {
+    return await ctx.ui.input("dustkeeper.online", JSON.stringify([call,link]), {timeout:5000}) === "ok";
+}
 
 /** 和 Pi 给 deepseek-flash 定的价一样（美元/百万 token），App 的「今天花了」才对得上 */
 const FLASH = { input: 0.3, output: 1.2, cacheRead: 0.006 };
@@ -347,6 +280,7 @@ async function askWithWebTool(tool: "deepseek_web_search" | "deepseek_read_url",
 	let j: any;
 	try {
 		const r = await fetch("https://api.deepseek.com/chat/completions", {
+			redirect: "error",
 			method: "POST",
 			headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
 			body: JSON.stringify({
@@ -423,11 +357,11 @@ const searchTool = defineTool({
 	parameters: Type.Object({
 		query: Type.String({ minLength: 2, maxLength: 120, description: "要查的问题，一句话写清楚，比如「今天上海天气」" }),
 	}),
-	async execute(_id, params, signal) {
+	async execute(_id, params, signal, _onUpdate, ctx) {
 		const query = clean(params.query, 120);
 		if (looksSecret(query)) return { content: [{ type: "text", text: "这句里像有密码、卡号之类的东西，不拿去网上搜。" }], details: undefined, isError: true };
-		if (++webThisRun > WEB_PER_RUN)
-			return { content: [{ type: "text", text: `这次已经上网 ${WEB_PER_RUN} 回了，先用查到的回答主人吧。` }], details: undefined, isError: true };
+        if (!await requestWeb(ctx,_id) || signal?.aborted)
+            return {content:[{type:"text",text:"本轮没有可用的联网授权或预算。"}],details:undefined,isError:true};
 		const r = await askWithWebTool(
 			"deepseek_web_search",
 			"用联网搜索查用户的问题，用中文把查到的事实说清楚，300 字以内，写明是哪天的消息；各家说法不一样就都说；查不到就直说查不到。" +
@@ -456,20 +390,10 @@ const readUrlTool = defineTool({
 		url: Type.String({ minLength: 8, maxLength: 600, description: "主人给的完整链接，http:// 或 https:// 开头" }),
 		question: Type.Optional(Type.String({ maxLength: 120, description: "主人想知道的，比如「讲了什么」「值不值得买」；没说就不填" })),
 	}),
-	async execute(_id, params, signal) {
+	async execute(_id, params, signal, _onUpdate, ctx) {
 		const url = String(params.url ?? "").trim();
-		let parsed: URL | null = null;
-		try {
-			parsed = new URL(url);
-		} catch {}
-		if (!parsed || !/^https?:$/.test(parsed.protocol))
-			return { content: [{ type: "text", text: "这不是网页链接（要 http:// 或 https:// 开头）。" }], details: undefined, isError: true };
-		if (parsed.username || parsed.password || !parsed.hostname.includes(".") || !/[a-z]$/i.test(parsed.hostname)
-			|| /\.(?:local|internal|lan|localhost|home)$/i.test(parsed.hostname)
-			|| /password|passwd|密码|token|secret|api[_-]?key|signature|[?&#](?:auth|code|key|sig|session|ticket|pwd)=/i.test(url))
-			return { content: [{ type: "text", text: "这个链接是主人电脑或内网里的（或者带着密码），不拿去外面读。" }], details: undefined, isError: true };
-		if (++webThisRun > WEB_PER_RUN)
-			return { content: [{ type: "text", text: `这次已经上网 ${WEB_PER_RUN} 回了，先用读到的回答主人吧。` }], details: undefined, isError: true };
+        if (!url || !await requestWeb(ctx,_id,url) || signal?.aborted)
+            return {content:[{type:"text",text:"请核对本轮提供的公开链接和联网预算，未读取网页。"}],details:undefined,isError:true};
 		const q = clean(params.question, 120) || "这个链接讲了什么？";
 		const r = await askWithWebTool(
 			"deepseek_read_url",
@@ -517,12 +441,12 @@ const diaryTool = defineTool({
 		mkdirSync(DIARY, { recursive: true });
 		const { day, time } = localDay();
 		appendFileSync(join(DIARY, `${day}.md`), `## ${time}\n${text}\n\n`);
-		return { content: [{ type: "text", text: "日记写好了。" }], details: undefined, terminate: true };
+		return { content: [{ type: "text", text: "日记写好了。" }], details: { saved: true }, terminate: true };
 	},
 });
 
 export default function (pi: ExtensionAPI) {
-	for (const t of [statusTool, menuTool, eatTool, scanTool, rememberTool, inventTool, noteTool, diaryTool, agendaTool, addEventTool, searchTool, readUrlTool, cityTool])
+	for (const t of [statusTool, workspaceTool, rememberTool, inventTool, noteTool, diaryTool, agendaTool, addEventTool, searchTool, readUrlTool, cityTool])
 		pi.registerTool(t);
 
 	// 记住的事不是每次都带：变了、上下文刚压缩过、或者隔了 20 次才带。
@@ -534,7 +458,6 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", resetMemory);
 	pi.on("session_compact", resetMemory);
 	pi.on("before_agent_start", async (_event, ctx) => {
-		webThisRun = 0;
 		const mem = (await ctx.ui.input("dustkeeper.memory", "", { timeout: 3000 })) || "（还没有）";
 		runsSinceMemory++;
 		const withMemory = mem !== lastMemory || runsSinceMemory >= 20;
@@ -620,7 +543,14 @@ function installFake(pi: ExtensionAPI) {
 					chunk({}, "tool_calls", usage);
 				};
 				const said = userText.split("【此刻】")[0].trim();
-				if (last.role === "tool") {
+                const selected = text(last).match(/可提议预览的选项：([0-9a-f]{12}) /);
+                if (last.role === "tool" && selected && text(last).includes("上次遗留资源检查")) {
+                    call("pet_workspace", {topic:"tasks",action:"preview",option:selected[1]});
+                } else if (last.role === "tool" && text(last).includes("任务待核对")) {
+                    call("pet_workspace", {topic:"inventory",action:"open",scope:"all"});
+                } else if (last.role === "tool" && text(last).includes("本机预览")) {
+                    say("[think] 请在本机核对这份清单。文件都还在原位。");
+                } else if (last.role === "tool") {
 					say(`[shy] 收到啦～主人说「${said.slice(0, 12) || "……"}」，本鲸记住了！`);
 				} else if (said.startsWith("【空闲】")) {
 					let script = FAKE_IDLE[fakeTurn++ % FAKE_IDLE.length];
@@ -633,7 +563,7 @@ function installFake(pi: ExtensionAPI) {
 					if (/摸/.test(e)) say("[headpat][fx:hearts] 嘿嘿……再摸一下也可以哦");
 					else if (/戳/.test(e)) say("[tickle] 呀！好痒～");
 					else if (/尾巴/.test(e)) say("[tail] 尾、尾巴不许碰！");
-					else if (/喂/.test(e)) say("[joy][fx:🍚] 好吃！");
+					else if (/把 \d+ 样东西放进胃里/.test(e)) say("[joy][fx:🍚] 好吃！");
 					else if (/回来/.test(e)) say("[wave][hop] 欢迎回来～");
 					else say("[think] 嗯……（测试大脑）");
 				} else if (/记住/.test(said)) {
@@ -641,12 +571,14 @@ function installFake(pi: ExtensionAPI) {
 				} else if (/日程/.test(said)) {
 					call("pet_agenda", {});
 				} else if (/便利贴/.test(said)) {
-					call("pet_note", { text: "记得喝水哦！（测试大脑贴的）", minutes: 2 });
+					call("pet_note", { text: said.includes("拒绝样例") ? "密码 测试样例" : "记得喝水哦！（测试大脑贴的）", minutes: 2 });
 				} else if (/发明/.test(said)) {
 					call("pet_invent", { name: "转圈喷水", when: "idle", script: "[spin][spout] 噗～转晕啦" });
 				} else {
-					const first = menuCandidates().find((c) => c.tier !== "snack");
-					if (/吃|饿|food/.test(said) && first) call("pet_eat_request", { ids: [String(first.id)] });
+
+					if (/查看清单|打开清单/.test(said)) call("pet_workspace", {topic:"overview",action:"read"});
+                    else if (said.includes("检查遗留资源")) call("pet_workspace", {topic:"tasks",action:"read"});
+					else if (/吃|饿|喂|food/.test(said)) say("[think] 清理时成功暂存的东西，才是我的饭哦～");
 					else say(`[shy] 收到啦～主人说「${said.slice(0, 12) || "……"}」，本鲸记住了！`);
 				}
 				res.write("data: [DONE]\n\n");

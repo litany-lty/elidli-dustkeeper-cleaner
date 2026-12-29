@@ -5,10 +5,7 @@ import Foundation
 enum WeatherPrefs {
     private static let d = UserDefaults.standard
     /// Say today's weather in the morning brief.
-    static var on: Bool {
-        get { d.object(forKey: "weather.on") as? Bool ?? true }
-        set { d.set(newValue, forKey: "weather.on") }
-    }
+    @PetPreference("weather.on") static var on = true
     static var city: String? { d.string(forKey: "weather.city") }
     static var lat: Double { d.double(forKey: "weather.lat") }
     static var lon: Double { d.double(forKey: "weather.lon") }

@@ -207,7 +207,7 @@ struct MemoryView: View {
                 }.labelsHidden().pickerStyle(.segmented).frame(width: 200)
                 Spacer()
                 if !book.showingTasks {
-                    Text("记忆会用于 AI 对话").font(.caption).foregroundStyle(.secondary)
+                    Text("记忆会用于 AI 对话").reviewNote(.caption)
                 }
             }.padding(16)
             Divider()
@@ -217,11 +217,7 @@ struct MemoryView: View {
                 noteList
             }
             if let message = book.error {
-                HStack {
-                    Text(message).foregroundStyle(.orange)
-                    Spacer()
-                    Button("知道了") { book.error = nil }
-                }.padding(.horizontal, 16)
+                ReviewRow(Text(message).foregroundStyle(.orange), Button("知道了") { book.error = nil }).padding(.horizontal, 16)
             }
             Divider()
             HStack {
@@ -257,10 +253,8 @@ struct MemoryView: View {
                 if !items.isEmpty {
                     Section(group.rawValue) {
                         ForEach(items) { note in
-                            HStack(spacing: 12) {
-                                Text(note.text).fixedSize(horizontal: false, vertical: true)
-                                Spacer()
-                                Text(note.day).font(.caption).foregroundStyle(.secondary)
+                            ReviewRow(Text(note.text).fixedSize(horizontal: false, vertical: true), spacing: 12) {
+                                Text(note.day).reviewNote(.caption)
                                 Button("编辑") {
                                     editing = note.id
                                     text = note.text

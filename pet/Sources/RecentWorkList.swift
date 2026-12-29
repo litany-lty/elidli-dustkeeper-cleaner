@@ -9,13 +9,11 @@ struct RecentWorkList: View {
         if rows.isEmpty {
             EmptyList(icon: "clock", text: "近 24 小时未发现变动文件达到 16 MiB 的工作目录")
         } else {
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(rows) { row in
-                        entry(row)
-                        if row.id != rows.last?.id { Divider().padding(.leading, 48) }
-                    }
-                }.padding(.horizontal, 18).padding(.vertical, 7)
+            AgentPreview(side:18,vertical:7,alignment:.center){
+                ForEach(rows) { row in
+                    entry(row)
+                    if row.id != rows.last?.id { Divider().padding(.leading, 48) }
+                }
             }
         }
     }
@@ -31,7 +29,7 @@ struct RecentWorkList: View {
                     Text(row.folder.lastPathComponent).font(.headline)
                         .lineLimit(1).truncationMode(.middle).help(row.path)
                     Text("\(row.files) 个文件 · \(Fmt.when(row.latest))")
-                        .font(.callout).foregroundStyle(.secondary).fixedSize()
+                        .reviewNote().fixedSize()
                 }
                 Text(row.folder.deletingLastPathComponent().path.compactPath)
                     .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary).font(.caption)
@@ -47,13 +45,7 @@ struct RecentWorkList: View {
             Spacer(minLength: 4)
             VStack(alignment: .trailing, spacing: 7) {
                 Text(Fmt.bytes(row.bytes)).font(.title3.weight(.semibold)).monospacedDigit()
-                GeometryReader { size in
-                    Capsule().fill(Color.secondary.opacity(0.14))
-                        .overlay(alignment: .leading) {
-                            Capsule().fill(Color.accentColor.opacity(0.8))
-                                .frame(width: size.size.width * CGFloat(row.bytes) / CGFloat(peak))
-                        }
-                }.frame(height: 5).accessibilityHidden(true)
+                AgentBar(value:row.bytes,peak:peak,ink:Color.accentColor.opacity(0.8)).frame(height:5)
             }.frame(width: 120)
             Button { reveal([row.path]) } label: { Image(systemName: "folder") }
                 .buttonStyle(.borderless).help("在访达中显示目录")

@@ -147,6 +147,7 @@ private extension JSONEncoder {
 /// time of day, the app in front, the battery.
 final class Presence {
     static let shared = Presence()
+    let playback = PlayerActivity()
 
     enum AppKind: String { case code, terminal, video, music, chat, design, office, game, browser, other }
 
@@ -192,7 +193,8 @@ final class Presence {
         if has(["jetbrains", "intellij", "xcode", "vscode", "com.microsoft.vscode", "cursor", "zed", "sublime", "pycharm", "goland", "webstorm", "android.studio", "nova", "bbedit"]) { return .code }
         if has(["terminal", "iterm", "warp", "ghostty", "alacritty", "kitty", "wezterm"]) { return .terminal }
         if has(["iina", "quicktime", "vlc", "infuse", "bilibili", "youku", "iqiyi", "tencent.tenvideo", "netflix", "potplayer", "movist"]) { return .video }
-        if has(["music", "spotify", "netease", "qqmusic", "kugou", "kuwo", "neteasemusic"]) { return .music }
+        if playback.confirmed(app) { return .music }
+        if has(["qqmusic", "cloudmusic", "neteasemusic"]) { return .other }
         if has(["wechat", "xinwechat", "qq", "telegram", "discord", "slack", "feishu", "lark", "dingtalk", "whatsapp", "messages"]) { return .chat }
         if has(["figma", "sketch", "photoshop", "illustrator", "procreate", "pixelmator", "affinity", "blender", "krita"]) { return .design }
         if has(["word", "excel", "powerpoint", "pages", "numbers", "keynote", "wps", "notion", "obsidian"]) { return .office }

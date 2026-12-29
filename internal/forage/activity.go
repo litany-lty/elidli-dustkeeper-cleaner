@@ -83,10 +83,7 @@ func (w workInventory) ranked() []WorkActivity {
 		}
 	}
 	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].Bytes == rows[j].Bytes {
-			return rows[i].Path < rows[j].Path
-		}
-		return rows[i].Bytes > rows[j].Bytes
+		return largerFirst(rows[i].Bytes, rows[j].Bytes, rows[i].Path, rows[j].Path)
 	})
 	return rows
 }

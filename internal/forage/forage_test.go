@@ -1,6 +1,7 @@
 package forage
 
 import (
+	"encoding/json"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -141,7 +142,10 @@ func buildHome(fx *fixture) {
 	fx.age("Library/Caches/qoder-updater", 5)
 	fx.file("Library/Caches/com.apple.Safari/Cache.db", 80<<10) // system cache: never
 	fx.age("Library/Caches/com.apple.Safari", 30)
-	fx.file("Library/Caches/com.busy.app/blob", 80<<10) // in use right now
+	busy := fx.file("Library/Caches/com.busy.app/blob", 80<<10)
+	if err := os.Chtimes(busy, fx.env.Now(), fx.env.Now()); err != nil {
+		fx.t.Fatal(err)
+	}
 	fx.file(".npm/_cacache/content-v2/sha512/aa/bb/"+strings.Repeat("c", 124), 40<<10)
 	fx.age(".npm", 3)
 	fx.file("Library/Logs/OldApp/a.log", 20<<10)
@@ -227,14 +231,14 @@ func buildHome(fx *fixture) {
 }
 
 func TestScanFindsTheRightFood(t *testing.T) {
-	fx := newFixture(t)
+	fx := idleFixture(t)
 	buildHome(fx)
 	m := fx.scan()
 
-	fx.want(m, "Library/Caches/JetBrains", TierMaybe, KindCache)
-	fx.want(m, "Library/Caches/qoder-updater", TierMaybe, KindCache)
-	fx.want(m, ".npm/_cacache", TierSnack, KindCache)
-	fx.want(m, "Library/Logs/OldApp", TierMaybe, KindLogs)
+	fx.never(m, "Library/Caches/JetBrains")
+	fx.never(m, "Library/Caches/qoder-updater")
+	fx.want(m, ".npm/_cacache", TierMaybe, KindCache)
+	fx.want(m, "Library/Logs/OldApp/a.log", TierMaybe, KindLogs)
 	fx.want(m, "Downloads/ChatGPT.dmg", TierMeal, KindInstaller)
 	fx.want(m, "Downloads/Qoder Installer.app", TierMeal, KindInstaller)
 	fx.want(m, "java_error_in_idea.hprof", TierMeal, KindCrashDump)
@@ -251,20 +255,20 @@ func TestScanFindsTheRightFood(t *testing.T) {
 	fx.never(m, "Downloads/zhaopianshenhe")     // the one kept
 	fx.never(m, "Downloads/zhaopianshenhe (2)") // different content
 
-	rep := fx.want(m, "openclaw_fixes_report.md", TierMeal, KindAIReport)
+	rep := fx.want(m, "openclaw_fixes_report.md", TierMaybe, KindAIReport)
 	if findByPath(m, fx.p("test.html")) != rep || findByPath(m, fx.p("openclaw_optimization_100_rounds.md")) != rep {
 		t.Fatalf("reports should be one group: %v", rep.Paths)
 	}
 	fx.never(m, "today_report.md")
 
-	fx.want(m, "Downloads/pdf/pdf_converter.py", TierMeal, KindOldVersion)
-	fx.want(m, "Downloads/pdf/pdf_converter_v2.py", TierMeal, KindOldVersion)
+	fx.want(m, "Downloads/pdf/pdf_converter.py", TierMaybe, KindOldVersion)
+	fx.want(m, "Downloads/pdf/pdf_converter_v2.py", TierMaybe, KindOldVersion)
 	fx.never(m, "Downloads/pdf/pdf_converter_v4.py")
 	fx.never(m, "Downloads/pdf/notes.md")
 
-	fx.want(m, ".dustkeeper-closeout-20261109", TierMeal, KindDatedDir)
-	fx.want(m, "tmp-dd8d6288d945dc58", TierMeal, KindTempDir)
-	fx.want(m, ".local/share/wanfa-fresh-reader-a400850", TierMeal, KindCheckout)
+	fx.want(m, ".dustkeeper-closeout-20261109", TierMaybe, KindDatedDir)
+	fx.want(m, "tmp-dd8d6288d945dc58", TierMaybe, KindTempDir)
+	fx.want(m, ".local/share/wanfa-fresh-reader-a400850", TierMaybe, KindCheckout)
 	fx.never(m, "release-20261001")
 
 	fx.want(m, "IdeaProjects/old-site/node_modules", TierMeal, KindDeps)
@@ -287,11 +291,13 @@ func TestScanFindsTheRightFood(t *testing.T) {
 }
 
 func TestEatSpitAndDigest(t *testing.T) {
-	fx := newFixture(t)
+	fx := idleFixture(t)
+	grantSnacks(fx.env)
 	buildHome(fx)
 	// A read-only cache folder has to be present at scan time. Injecting
 	// new data after staging must block even an immediate manual digest.
-	if err := os.Chmod(fx.p(".npm/_cacache/content-v2/sha512/aa/bb"), 0555); err != nil {
+	validGoFixture(t, fx, consentCache, false)
+	if err := os.Chmod(fx.p(consentCache+"/ff"), 0555); err != nil {
 		t.Fatal(err)
 	}
 	m := fx.scan()
@@ -309,7 +315,7 @@ func TestEatSpitAndDigest(t *testing.T) {
 			t.Fatalf("--snacks ate a %s", e.Tier)
 		}
 	}
-	if exists(fx.p(".npm/_cacache")) || !exists(fx.p("Library/Caches/JetBrains")) || !exists(fx.p("Library/Caches/qoder-updater")) {
+	if exists(fx.p(consentCache)) || !exists(fx.p(".npm/_cacache")) || !exists(fx.p("Library/Caches/JetBrains")) || !exists(fx.p("Library/Caches/qoder-updater")) {
 		t.Fatal("automatic staging crossed the cache allowlist")
 	}
 	if exists(fx.p("Downloads/ChatGPT.dmg")) == false {
@@ -389,6 +395,7 @@ func TestEatRefusesWhatChangedAfterTheScan(t *testing.T) {
 
 func TestEatRefusesAStaleMenu(t *testing.T) {
 	fx := newFixture(t)
+	grantSnacks(fx.env)
 	buildHome(fx)
 	fx.scan()
 	fx.env.Now = func() time.Time { return time.Now().Add(25 * time.Hour) }
@@ -479,53 +486,94 @@ func TestFeed(t *testing.T) {
 	}
 }
 
-func TestTreat(t *testing.T) {
-	home := t.TempDir()
-	env, err := NewEnv(home)
+func TestLegacyFullnessSurvivesRemovedTreats(t *testing.T) {
+	fx := idleFixture(t)
+	now := fx.env.Now()
+	updated := now.Add(-18 * time.Hour)
+	meal := now.Add(-24 * time.Hour)
+	if err := writeJSON(fx.env.statePath(), map[string]any{
+		"fullness": 48.25, "updated_at": updated, "last_meal_at": meal,
+		"total_eaten_bytes": 4096, "meals": 2,
+		"last_treat_at": updated, "treat_day": now.Local().Format("2006-01-02"),
+		"treats_today": 6, "treats": 42,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The old value still decays from its original timestamp. Reading it
+	// must not replay an old treat or reset the pet to the default fullness.
+	s := GetStatus(fx.env)
+	if s.Fullness != 23 || s.LastMealAt == nil || !s.LastMealAt.Equal(meal) || s.Meals != 2 || s.TotalEatenBytes != 4096 {
+		t.Fatal(s)
+	}
+	status, err := json.Marshal(s)
 	if err != nil {
 		t.Fatal(err)
 	}
-	env.DataDir = filepath.Join(home, ".dustkeeper-pet")
-	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.Local)
-	env.Now = func() time.Time { return now }
+	fx.scan()
+	st, err := loadState(fx.env)
+	if err != nil || st.Fullness != 48.25 || !st.UpdatedAt.Equal(updated) || !st.LastMealAt.Equal(meal) || st.Meals != 2 || st.TotalEatenBytes != 4096 {
+		t.Fatal(st, err)
+	}
+	saved, err := os.ReadFile(fx.env.statePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"last_treat_at", "treat_day", "treats_today", "treats"} {
+		if strings.Contains(string(status), key) || strings.Contains(string(saved), key) {
+			t.Fatalf("obsolete field %s still present", key)
+		}
+	}
+}
 
-	if _, err := Treat(env, "cake"); err == nil {
-		t.Fatal("unknown treat should fail")
+func TestFullnessRequiresSuccessfulStaging(t *testing.T) {
+	fx := idleFixture(t)
+	if err := saveState(fx.env, State{UpdatedAt: fx.env.Now()}); err != nil {
+		t.Fatal(err)
 	}
-	r, err := Treat(env, "rice")
-	if err != nil || !r.Eaten || r.Fullness != 62 || r.TreatsToday != 1 {
-		t.Fatalf("first rice: %+v %v", r, err)
-	}
-	// Fill her up: she refuses once nearly full.
-	for i := 0; i < 3; i++ {
-		if _, err := Treat(env, "omurice"); err != nil {
-			t.Fatal(err)
+	check := func(fullness, meals int, bytes int64) {
+		t.Helper()
+		s := GetStatus(fx.env)
+		if s.Fullness != fullness || s.Meals != meals || s.TotalEatenBytes != bytes || (s.LastMealAt == nil) != (meals == 0) {
+			t.Fatalf("unexpected meal credit: %+v", s)
 		}
 	}
-	r, _ = Treat(env, "fish")
-	if r.Eaten || r.Refused != "full" {
-		t.Fatalf("should be full: %+v", r)
+	if _, err := Eat(fx.env, []string{"no-menu"}, false); err == nil {
+		t.Fatal("accepted a missing menu")
 	}
-	// Hours later she is hungry again but the daily limit still applies.
-	now = now.Add(30 * time.Hour / 10) // +3h, same day
-	st, _ := loadState(env)
-	st.Fullness, st.UpdatedAt = 20, now
-	_ = saveState(env, st)
-	for i := 0; i < 2; i++ {
-		if r, _ := Treat(env, "fish"); !r.Eaten {
-			t.Fatalf("treat %d should be eaten: %+v", i, r)
-		}
+	fx.scan()
+	check(0, 0, 0)
+
+	const path = "Downloads/old.dmg"
+	fx.file(path, 50<<10)
+	fx.age(path, 30)
+	item := fx.want(fx.scan(), path, TierMeal, KindInstaller)
+	check(0, 0, 0)
+	if r, err := Feed(fx.env, []string{fx.p("Downloads")}); err != nil || len(r.Skipped) != 1 {
+		t.Fatal(r, err)
 	}
-	r, _ = Treat(env, "fish")
-	if r.Eaten || r.Refused != "today_limit" || r.TreatsToday != MaxTreatsPerDay {
-		t.Fatalf("daily limit: %+v", r)
+	check(0, 0, 0)
+
+	r, err := Eat(fx.env, []string{item.ID, "unknown"}, false)
+	if err != nil || len(r.Eaten) != 1 || len(r.Skipped) != 1 || len(r.Eaten[0].Bites) != 1 ||
+		!exists(r.Eaten[0].Bites[0].Stored) || exists(fx.p(path)) {
+		t.Fatal(r, err)
 	}
-	if s := GetStatus(env); s.TreatsToday != MaxTreatsPerDay || s.LastTreatAt == nil {
-		t.Fatalf("status: %+v", s)
+	check(12, 1, item.Bytes)
+	if again, err := Eat(fx.env, []string{item.ID}, false); err != nil || len(again.Eaten) != 0 {
+		t.Fatal(again, err)
 	}
-	// A new day resets the count.
-	now = now.Add(24 * time.Hour)
-	if r, _ := Treat(env, "rice"); !r.Eaten || r.TreatsToday != 1 {
-		t.Fatalf("new day: %+v", r)
+	if d, err := Digest(fx.env, []string{r.Eaten[0].ID}); err != nil || len(d.Digested) != 1 {
+		t.Fatal(d, err)
 	}
+	check(12, 1, item.Bytes)
+
+	// Immediate cleanup goes through staging too. The cache earns one meal.
+	fx.file(chromeFile, 24<<10)
+	cache := fx.disk()[fx.p(chromeDir)]
+	check(12, 1, item.Bytes)
+	if released, err := Release(fx.env, []string{cache.ID}); err != nil || released.DeletedCount != 1 || exists(cache.Path) {
+		t.Fatal(released, err)
+	}
+	check(24, 2, item.Bytes+cache.Bytes)
 }

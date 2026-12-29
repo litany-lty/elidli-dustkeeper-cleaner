@@ -26,25 +26,26 @@ const (
 	idleProject   = 30
 	idleTool      = 45
 	idleMedia     = 60
-	activeWindow  = time.Hour // a snack touched this recently is in use
+	activeWindow  = time.Hour // short activity guard for duplicate and staged-file checks
 )
 
 // Size floors. A variable so tests can use small files.
-var lim = struct{ snack, appCache, logs, tool, media, mediaChild, deps, dir, installer int64 }{
+var lim = struct{ snack, appCache, logs, tool, media, mediaChild, deps, dir, installer, idleSort int64 }{
 	snack: 50 * mb, appCache: 200 * mb, logs: 20 * mb, tool: 300 * mb, media: 300 * mb,
-	mediaChild: 100 * mb, deps: 20 * mb, dir: mb, installer: mb,
+	mediaChild: 100 * mb, deps: 20 * mb, dir: mb, installer: mb, idleSort: 128 * mb,
 }
 
 type finder struct {
-	env      *Env
-	now      time.Time
-	budget   time.Duration
-	mu       sync.Mutex
-	found    []Candidate
-	notes    []string
-	mcache   map[string]Measure
-	mcacheM  sync.Mutex
-	projects map[string][]string
+	env               *Env
+	now               time.Time
+	budget            time.Duration
+	mu                sync.Mutex
+	found             []Candidate
+	notes             []string
+	mcache            map[string]Measure
+	mcacheM           sync.Mutex
+	projects          map[string][]string
+	duplicateReserved []string
 }
 
 func (f *finder) note(format string, a ...any) {
@@ -123,12 +124,6 @@ func (f *finder) offer(c Candidate) {
 			return
 		}
 		lower = lower || demote
-		if c.Tier == TierSnack {
-			if why := f.env.activityRisk(p, m.Print.IsDir, activeWindow); why != "" {
-				f.note("%s %s，先保留", short(p, f.env.Home), why)
-				return
-			}
-		}
 		c.Prints = append(c.Prints, m.Print)
 	}
 	if lower {
@@ -136,6 +131,9 @@ func (f *finder) offer(c Candidate) {
 		c.Reason = "你之前保留过这里的文件。" + c.Reason
 	}
 	c.Selected = c.Tier != TierMaybe
+	if c.Kind == KindDuplicate && !validDuplicateGroup(c) {
+		return
+	}
 	f.mu.Lock()
 	f.found = append(f.found, c)
 	f.mu.Unlock()
@@ -174,18 +172,17 @@ var snackCaches = []snackSpec{
 	{"Library/pnpm/store", "pnpm 包仓库"},
 	{"Library/Caches/Yarn", "Yarn 缓存"},
 	{"Library/Caches/go-build", "Go 编译缓存"},
+	{".cache/go-build", "Go 编译缓存"},
 	{"Library/Caches/pip", "pip 缓存"},
 	{"Library/Caches/pypoetry", "Poetry 缓存"},
 	{"Library/Caches/CocoaPods", "CocoaPods 缓存"},
 	{"Library/Caches/electron-builder", "electron-builder 缓存"},
-	{"Library/Caches/*-updater", "软件更新器下载的旧安装包"},
-	{"Library/Caches/*.ShipIt", "软件更新器下载的旧安装包"},
-	{"Library/Developer/Xcode/DerivedData", "Xcode 编译产物"},
+	{"Library/Caches/*-updater", "应用更新文件"},
+	{"Library/Caches/*.ShipIt", "应用更新文件"},
 	{"Library/Developer/CoreSimulator/Caches", "iOS 模拟器缓存"},
 	{".npm/_cacache", "npm 缓存"},
 	{".cache/uv", "uv 缓存"},
 	{".cache/pip", "pip 缓存"},
-	{".gradle/caches", "Gradle 缓存"},
 	{".cargo/registry/cache", "Cargo 下载缓存"},
 	{".bun/install/cache", "Bun 缓存"},
 }
@@ -212,19 +209,39 @@ func (f *finder) snack(p, label string) {
 	if m.Bytes < lim.snack {
 		return
 	}
-	if !m.Complete || !m.Print.IsDir {
-		f.note("%s 未能完整盘点，先保留", short(p, f.env.Home))
+	if !m.Print.IsDir {
 		return
 	}
-	if f.now.Sub(m.Newest) < activeWindow {
-		f.note("%s 正在被使用（1 小时内有写入），这次先不吃", short(p, f.env.Home))
+	if why := f.env.cacheReview(p, m, f.now); why != "" {
+		f.note("%s 缓存 · %s", short(p, f.env.Home), why)
 		return
 	}
-	if !f.env.autoCache(p) || m.Links || len(m.Repos) > 0 || m.HasUserState || m.UnknownContent || f.env.inCheckout(p) {
-		f.add(TierMaybe, KindCache, label, "需要确认这里的内容可以重新生成。", []string{p}, m.Bytes, true, m.Newest)
+	if f.env.autoCache(p) && !f.env.verifiedCache(p, p, m, time.Now().Add(f.budget)) {
+		f.note("%s · 无法确认编译缓存的完整性，已保留", short(p, f.env.Home))
 		return
 	}
-	f.add(TierSnack, KindCache, label, label+"。删掉后对应软件需要时会自动重新生成。", []string{p}, m.Bytes, m.Complete, m.Newest)
+	if !f.env.autoCache(p) {
+		if why := f.env.activityRisk(p, true, diskIdle); why != "" {
+			f.note("%s 缓存 · %s", short(p, f.env.Home), why)
+			return
+		}
+		f.add(TierMaybe, KindCache, label, "近 3 天未发现改动或占用。请先确认可以重新生成。", []string{p}, m.Bytes, true, m.Newest)
+		return
+	}
+	// Explicitly skipped snacks stay manual even when otherwise idle.
+	if hide, manual := f.env.choices.decision(m.Print, TierSnack); hide {
+		return
+	} else if manual {
+		if f.env.activityRisk(p, true, diskIdle) == "" {
+			f.add(TierMaybe, KindCache, label, "你之前保留过这里的文件。请核对后决定。", []string{p}, m.Bytes, true, m.Newest)
+		}
+		return
+	}
+	if why := f.env.cacheRisk(p, m, f.now, time.Now().Add(f.budget)); why != "" {
+		f.note("%s 缓存 · %s", short(p, f.env.Home), why)
+		return
+	}
+	f.add(TierSnack, KindCache, label, "至少 3 天没有改动，未发现占用。下次使用时会重新生成或下载。", []string{p}, m.Bytes, true, m.Newest)
 }
 
 func (f *finder) ruleSnacks() {
@@ -263,26 +280,10 @@ func (f *finder) ruleSnacks() {
 		}
 		f.snack(p, e.Name()+" 的应用缓存")
 	}
-	// Old logs: any Library/Logs entry nobody has written to for 14 days.
-	logs := f.env.rel("Library", "Logs")
-	var paths []string
-	var total int64
-	var newest time.Time
-	for _, e := range f.readDir(logs) {
-		p := filepath.Join(logs, e.Name())
-		m := f.measure(p, nil)
-		if !m.Complete || f.days(m.Newest) < idleReport {
-			continue
-		}
-		paths = append(paths, p)
-		total += m.Bytes
-		if m.Newest.After(newest) {
-			newest = m.Newest
-		}
+	for _, rel := range reviewStores {
+		f.measure(f.env.rel(rel), nil)
 	}
-	if total >= lim.logs {
-		f.add(TierMaybe, KindLogs, "旧日志", fmt.Sprintf("%d 个日志文件夹 14 天以上没更新，只在排查旧问题时才有用。", len(paths)), paths, total, true, newest)
-	}
+	f.ruleOldLogs()
 }
 
 // ---------------------------------------------------------------- meals
@@ -308,48 +309,7 @@ func (f *finder) userDropDirs() []string {
 	return []string{f.env.rel("Downloads"), f.env.rel("Desktop")}
 }
 
-func (f *finder) ruleInstallers() {
-	for _, root := range f.userDropDirs() {
-		f.walkShallow(root, 2, func(p string, e os.DirEntry) bool {
-			top := filepath.Dir(p) == root
-			if !isInstaller(e.Name(), e.IsDir(), top) {
-				return e.IsDir() && !strings.HasSuffix(e.Name(), ".app")
-			}
-			m := f.measure(p, nil)
-			age := f.days(m.Newest)
-			if age < idleInstaller || m.Bytes < lim.installer {
-				return false
-			}
-			why := fmt.Sprintf("安装包，放了 %d 天。软件装好后安装包就用不上了，要重装可以再下载。", age)
-			if ext := strings.ToLower(filepath.Ext(e.Name())); ext == ".exe" || ext == ".msi" {
-				why = fmt.Sprintf("Windows 的安装包或程序，在这台 Mac 上运行不了，放了 %d 天。", age)
-			}
-			f.add(TierMeal, KindInstaller, e.Name(), why, []string{p}, m.Bytes, m.Complete, m.Newest)
-			return false
-		})
-	}
-}
-
 var crashDump = regexp.MustCompile(`(?i)(\.hprof$|^java_error_in_.*\.log$|^hs_err_pid\d+\.log$|\.dmp$|^core\.\d+$)`)
-
-func (f *finder) ruleCrashDumps() {
-	dirs := append([]string{f.env.Home}, f.userDropDirs()...)
-	for _, d := range dirs {
-		for _, e := range f.readDir(d) {
-			if e.IsDir() || !crashDump.MatchString(e.Name()) {
-				continue
-			}
-			p := filepath.Join(d, e.Name())
-			m := f.measure(p, nil)
-			if f.days(m.Newest) < 1 {
-				continue
-			}
-			f.add(TierMeal, KindCrashDump, e.Name(),
-				fmt.Sprintf("程序崩溃时留下的内存转储（%d 天前），只在排查那次崩溃时有用。", f.days(m.Newest)),
-				[]string{p}, m.Bytes, true, m.Newest)
-		}
-	}
-}
 
 // ----- duplicates
 
@@ -387,158 +347,8 @@ var aiReport = regexp.MustCompile(`(?i)((^|[_\-. ])(report|analysis|round\d*|opt
 var aiReportExt = map[string]bool{".md": true, ".html": true, ".htm": true, ".txt": true, ".log": true, ".json": true, ".csv": true}
 var aiScratch = regexp.MustCompile(`(?i)^((test|tmp|temp|scratch|debug|output_test)([_\-.].*)?\.(html?|py|js|ts|md|txt|json|pdf|png)|ocr_page\d+\.png|page\d+_test\.png)$`)
 
-func (f *finder) ruleAIReports() {
-	downloads := f.env.rel("Downloads")
-	dirs := append([]string{f.env.Home}, f.userDropDirs()...)
-	for _, d := range dirs {
-		type group struct {
-			paths, names []string
-			total        int64
-			newest       time.Time
-		}
-		var scratch, reports group
-		for _, e := range f.readDir(d) {
-			if e.IsDir() {
-				continue
-			}
-			n := e.Name()
-			isScratch := aiScratch.MatchString(n)
-			isReport := !isScratch && aiReport.MatchString(n) && aiReportExt[strings.ToLower(filepath.Ext(n))]
-			if !isScratch && !isReport {
-				continue
-			}
-			p := filepath.Join(d, n)
-			m := f.measure(p, nil)
-			if f.days(m.Newest) < idleReport {
-				continue
-			}
-			g := &scratch
-			// A "report" in Downloads is often something downloaded on purpose.
-			if isReport && d != downloads {
-				g = &scratch
-			} else if isReport {
-				g = &reports
-			}
-			g.paths = append(g.paths, p)
-			g.names = append(g.names, n)
-			g.total += m.Bytes
-			if m.Newest.After(g.newest) {
-				g.newest = m.Newest
-			}
-		}
-		if len(scratch.paths) > 0 {
-			sort.Strings(scratch.names)
-			eg := strings.Join(scratch.names[:min(3, len(scratch.names))], "、")
-			f.add(TierMeal, KindAIReport, fmt.Sprintf("%d 个 AI 生成的报告和测试文件（%s）", len(scratch.paths), short(d, f.env.Home)),
-				fmt.Sprintf("像 %s 这类，是 AI 干活时顺手写的报告、测试或草稿。最近的一个也 %d 天没动了。", eg, f.days(scratch.newest)),
-				scratch.paths, scratch.total, true, scratch.newest)
-		}
-		if len(reports.paths) > 0 {
-			sort.Strings(reports.names)
-			eg := strings.Join(reports.names[:min(3, len(reports.names))], "、")
-			f.add(TierMaybe, KindAIReport, fmt.Sprintf("%d 个报告类文件（%s）", len(reports.paths), short(d, f.env.Home)),
-				fmt.Sprintf("像 %s。可能是 AI 生成的，也可能是你特意下载来看的，所以默认不吃。最近的一个 %d 天没动。", eg, f.days(reports.newest)),
-				reports.paths, reports.total, true, reports.newest)
-		}
-		f.oldVersionsIn(d)
-	}
-	// Old versions also pile up one level down (e.g. Downloads/pdf/).
-	for _, d := range f.userDropDirs() {
-		for _, e := range f.readDir(d) {
-			if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
-				f.oldVersionsIn(filepath.Join(d, e.Name()))
-			}
-		}
-	}
-}
-
 var versioned = regexp.MustCompile(`(?i)^(.+?)(?:[_\-]v(\d+)|[_\-](final))?\.(py|js|ts|mjs|sh|md|html|txt)$`)
 var backupFile = regexp.MustCompile(`(?i)(\.(bak|orig|old)|~)$`)
-
-func (f *finder) oldVersionsIn(d string) {
-	if !f.env.canList(d) {
-		return
-	}
-	if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
-		return // version history belongs to git here
-	}
-	type ver struct {
-		name string
-		v    int
-	}
-	groups := map[string][]ver{}
-	var backups []string
-	for _, e := range f.readDir(d) {
-		if e.IsDir() {
-			continue
-		}
-		n := e.Name()
-		if backupFile.MatchString(n) {
-			backups = append(backups, n)
-			continue
-		}
-		m := versioned.FindStringSubmatch(n)
-		if m == nil {
-			continue
-		}
-		v := 1
-		if m[2] != "" {
-			v, _ = strconv.Atoi(m[2])
-		}
-		if m[3] != "" {
-			v = 1 << 20
-		}
-		key := strings.ToLower(m[1] + "." + m[4])
-		groups[key] = append(groups[key], ver{n, v})
-	}
-	var paths, kept []string
-	var total int64
-	var newest time.Time
-	consider := func(n string) {
-		p := filepath.Join(d, n)
-		m := f.measure(p, nil)
-		if f.days(m.Newest) < idleReport {
-			return
-		}
-		paths = append(paths, p)
-		total += m.Bytes
-		if m.Newest.After(newest) {
-			newest = m.Newest
-		}
-	}
-	for _, g := range groups {
-		if len(g) < 2 {
-			continue
-		}
-		hasVersion := false
-		for _, x := range g {
-			if x.v > 1 {
-				hasVersion = true
-			}
-		}
-		if !hasVersion {
-			continue
-		}
-		sort.Slice(g, func(i, j int) bool { return g[i].v > g[j].v })
-		kept = append(kept, g[0].name)
-		for _, x := range g[1:] {
-			consider(x.name)
-		}
-	}
-	for _, n := range backups {
-		consider(n)
-	}
-	if len(paths) == 0 {
-		return
-	}
-	why := "这些是旧版本或备份文件"
-	if len(kept) > 0 {
-		sort.Strings(kept)
-		why = fmt.Sprintf("已经有更新的版本（%s），这些旧版", strings.Join(kept[:min(3, len(kept))], "、"))
-	}
-	f.add(TierMeal, KindOldVersion, fmt.Sprintf("%d 个旧版本文件（%s）", len(paths), short(d, f.env.Home)),
-		fmt.Sprintf("%s %d 天没动了。", why, f.days(newest)), paths, total, true, newest)
-}
 
 // ----- dated / temp / hash-suffixed folders
 
@@ -559,70 +369,344 @@ func looksLikeHash(s string) bool {
 	return strings.ContainsAny(s, "0123456789") && strings.ContainsAny(s, "abcdef")
 }
 
-func (f *finder) leftoverRoots() []string {
-	roots := []string{f.env.Home, f.env.rel(".local", "share")}
-	roots = append(roots, f.userDropDirs()...)
-	roots = append(roots, f.projectRoots()...)
-	return roots
+// Each root grants independent discovery scopes. Walking into a subfolder
+// can only narrow them. Neither labels nor model suggestions change a tier.
+type discoveryScope uint16
+
+const (
+	reports discoveryScope = 1 << iota
+	versions
+	transfers
+	installers
+	oldFiles
+	namedFolders
+	hiddenTools
+	sharedTools
+	movieFolders
+)
+
+type evidenceCatalog struct {
+	*finder
+	roots             map[string]discoveryScope
+	recent, uncertain int
 }
 
-func (f *finder) ruleLeftoverDirs() {
-	seen := map[string]bool{}
-	for _, root := range f.leftoverRoots() {
-		for _, e := range f.readDir(root) {
-			p := filepath.Join(root, e.Name())
-			if seen[p] {
-				continue
-			}
-			seen[p] = true
-			if !e.IsDir() {
-				continue // dated file names (photos, recordings) are personal more often than not
-			}
-			name := strings.TrimPrefix(e.Name(), ".")
-			var kind, why string
-			if t, ok := nameDate(name); ok && f.days(t) >= idleDated {
-				kind, why = KindDatedDir, fmt.Sprintf("名字里的日期 %s 已经过去 %d 天", t.Format("2006-01-02"), f.days(t))
-			} else if e.IsDir() && tempName.MatchString(name) {
-				kind, why = KindTempDir, "名字看就是临时目录"
-			} else if m := hashSuffix.FindStringSubmatch(name); e.IsDir() && m != nil && looksLikeHash(m[2]) {
-				kind, why = KindCheckout, fmt.Sprintf("名字带提交哈希 %s，像是 AI 临时拉下来的代码副本", m[2])
-			} else {
-				continue
-			}
-			if !f.eligible(p) {
-				continue
-			}
-			m := f.measure(p, nil)
-			if !m.Complete {
-				f.note("%s 太大或读不全，没法确认有没有在用，跳过", short(p, f.env.Home))
-				continue
-			}
-			age := f.days(m.Newest)
-			if age < idleDated || m.Bytes < lim.dir {
-				continue
-			}
-			f.add(TierMeal, kind, short(p, f.env.Home), fmt.Sprintf("%s，里面最近的改动也是 %d 天前。", why, age),
-				[]string{p}, m.Bytes, true, m.Newest)
+func (f *finder) ruleCatalog() {
+	scopes := map[string]discoveryScope{
+		f.env.Home:                   reports | versions | namedFolders | hiddenTools,
+		f.env.rel(".local", "share"): namedFolders | sharedTools,
+		f.env.rel("Movies"):          movieFolders,
+	}
+	for _, root := range f.userDropDirs() {
+		scopes[root] |= reports | versions | namedFolders | transfers | installers | oldFiles
+	}
+	for _, root := range f.env.projectRoots() {
+		scopes[root] |= namedFolders
+	}
+	catalog := evidenceCatalog{finder: f, roots: scopes}
+	for _, root := range sortedNames(scopes) {
+		catalog.visit(root, 0)
+	}
+	catalog.finishRemnants()
+}
+
+// Groups contain only paths backed by this inventory. Admission to the
+// menu still goes through offer's independent identity and keeper checks.
+type evidenceGroup struct {
+	paths  []string
+	bytes  int64
+	newest time.Time
+}
+
+func (g *evidenceGroup) include(p string, m Measure) {
+	g.paths = append(g.paths, p)
+	g.bytes += m.Bytes
+	if m.Newest.After(g.newest) {
+		g.newest = m.Newest
+	}
+}
+
+func (g evidenceGroup) examples() string {
+	names := make([]string, 0, 3)
+	for _, p := range g.paths[:min(3, len(g.paths))] {
+		names = append(names, filepath.Base(p))
+	}
+	return strings.Join(names, "、")
+}
+
+type savedVersion struct {
+	name string
+	rank int
+}
+
+// A drop folder can contain a preallocated transfer. A companion may
+// appear after discovery beside the file or the folder containing it.
+// Use the same no-follow veto when collecting and immediately before moving.
+func (e *Env) pendingDrop(path string) bool {
+	downloads, desktop := e.rel("Downloads")+"/", e.rel("Desktop")+"/"
+	for p := path; strings.HasPrefix(p, downloads) || strings.HasPrefix(p, desktop); p = filepath.Dir(p) {
+		if _, err := os.Lstat(p + ".aria2"); !os.IsNotExist(err) {
+			return true
 		}
+	}
+	return false
+}
+
+func (c *evidenceCatalog) visit(dir string, scope discoveryScope) {
+	// The same directory can also be an explicit project root. Merge only
+	// identical path spellings and consume each root once, parent first.
+	scope |= c.roots[dir]
+	delete(c.roots, dir)
+	if scope == 0 || !c.env.canList(dir) {
+		return
+	}
+	if scope&versions != 0 && exists(filepath.Join(dir, ".git")) {
+		scope &^= versions
+	}
+	var scratch, downloaded, older evidenceGroup
+	families := map[string][]savedVersion{}
+	for _, entry := range c.readDir(dir) {
+		name := entry.Name()
+		path := filepath.Join(dir, name)
+		folder := entry.IsDir()
+		visible := !strings.HasPrefix(name, ".")
+		if folder {
+			if scope&namedFolders != 0 && !partialName(name) {
+				c.reviewFolder(path, name, false)
+			}
+			if scope&sharedTools != 0 || scope&hiddenTools != 0 && !visible && !splitTool[name] {
+				c.reviewFolder(path, name, true)
+			}
+			if scope&movieFolders != 0 {
+				c.movies(path)
+			}
+		} else {
+			if scope&reports != 0 {
+				c.report(path, name, &scratch, &downloaded)
+			}
+			if scope&versions != 0 {
+				if backupFile.MatchString(name) {
+					source := backupFile.ReplaceAllString(name, "")
+					if source != "" && source != "." && source != ".." {
+						original := filepath.Join(dir, source)
+						if st, err := os.Lstat(original); err == nil && st.Mode().IsRegular() && c.eligible(original) {
+							c.oldRecord(&older, path)
+						}
+					}
+				} else if v := versioned.FindStringSubmatch(name); v != nil {
+					rank := 1
+					if v[2] != "" {
+						rank, _ = strconv.Atoi(v[2])
+					}
+					if v[3] != "" {
+						rank = 1 << 20
+					}
+					key := strings.ToLower(v[1] + "." + v[4])
+					families[key] = append(families[key], savedVersion{name, rank})
+				}
+			}
+		}
+		if !visible || scope&(transfers|installers|oldFiles) == 0 {
+			continue
+		}
+		if partialName(name) {
+			if scope&transfers != 0 {
+				c.remnant(kindPartial, path, name)
+			}
+			continue
+		}
+		// Version discovery below a drop root has a narrower scope.
+		// Package and transfer exclusions apply separately to media.
+		child := versions
+		if !strings.HasSuffix(name, ".aria2") && !c.env.isProtected(path) && entry.Type()&os.ModeSymlink == 0 && !c.env.pendingDrop(path) {
+			if scope&installers != 0 && isInstaller(name, folder, scope&transfers != 0) {
+				c.install(path)
+			} else if !strings.HasSuffix(name, ".app") {
+				child |= installers
+			}
+			if scope&oldFiles != 0 {
+				if folder && !strings.HasSuffix(name, ".app") {
+					child |= oldFiles
+				}
+				if !folder {
+					if st, err := entry.Info(); err == nil && st.Size() >= lim.media {
+						m := c.measure(path, nil)
+						if age, ok := c.staleUse(path, m); ok {
+							c.add(TierMaybe, KindOldMedia, name, fmt.Sprintf("大文件，最近可查的修改或打开记录在 %d 天前。", age), []string{path}, m.Bytes, true, m.Newest)
+						}
+					}
+				}
+			}
+		}
+		if folder && scope&transfers != 0 {
+			c.visit(path, child)
+		}
+	}
+	if len(scratch.paths) > 0 {
+		c.add(TierMaybe, KindAIReport, fmt.Sprintf("%d 个疑似报告和测试文件（%s）", len(scratch.paths), short(dir, c.env.Home)),
+			fmt.Sprintf("名称与报告或草稿相似，例如 %s。至少 %d 天没有改动，请确认用途。", scratch.examples(), c.days(scratch.newest)),
+			scratch.paths, scratch.bytes, true, scratch.newest)
+	}
+	if len(downloaded.paths) > 0 {
+		c.add(TierMaybe, KindAIReport, fmt.Sprintf("%d 个报告类文件（%s）", len(downloaded.paths), short(dir, c.env.Home)),
+			fmt.Sprintf("像 %s。至少 %d 天没有改动，请确认是否仍有用。", downloaded.examples(), c.days(downloaded.newest)),
+			downloaded.paths, downloaded.bytes, true, downloaded.newest)
+	}
+	var kept []string
+	for _, family := range families {
+		if len(family) < 2 {
+			continue
+		}
+		sort.Slice(family, func(i, j int) bool { return family[i].rank > family[j].rank })
+		if family[0].rank <= 1 {
+			continue
+		}
+		kept = append(kept, family[0].name)
+		for _, v := range family[1:] {
+			c.oldRecord(&older, filepath.Join(dir, v.name))
+		}
+	}
+	if len(older.paths) > 0 {
+		why := "这些是旧版本或备份文件"
+		if len(kept) > 0 {
+			sort.Strings(kept)
+			why = fmt.Sprintf("同目录有更高版本号的文件（%s）。以下文件可能有独立改动，已", strings.Join(kept[:min(3, len(kept))], "、"))
+		}
+		c.add(TierMaybe, KindOldVersion, fmt.Sprintf("%d 个旧版本文件（%s）", len(older.paths), short(dir, c.env.Home)),
+			fmt.Sprintf("%s %d 天没动了。", why, c.days(older.newest)), older.paths, older.bytes, true, older.newest)
+	}
+}
+
+func (c *evidenceCatalog) oldRecord(group *evidenceGroup, path string) {
+	m := c.measure(path, nil)
+	if c.days(m.Newest) >= idleReport {
+		group.include(path, m)
+	}
+}
+
+func (c *evidenceCatalog) report(path, name string, scratch, downloaded *evidenceGroup) {
+	if crashDump.MatchString(name) {
+		m := c.measure(path, nil)
+		if c.days(m.Newest) >= 1 {
+			c.add(TierMeal, KindCrashDump, name, fmt.Sprintf("程序崩溃时留下的内存转储（%d 天前），只在排查那次崩溃时有用。", c.days(m.Newest)), []string{path}, m.Bytes, true, m.Newest)
+		}
+	}
+	if aiScratch.MatchString(name) {
+		c.oldRecord(scratch, path)
+	} else if aiReport.MatchString(name) && aiReportExt[strings.ToLower(filepath.Ext(name))] {
+		if filepath.Dir(path) == c.env.rel("Downloads") {
+			scratch = downloaded
+		}
+		c.oldRecord(scratch, path)
+	}
+}
+
+func (c *evidenceCatalog) install(path string) {
+	m := c.measure(path, nil)
+	age := c.days(m.Newest)
+	if age < idleInstaller || m.Bytes < lim.installer {
+		return
+	}
+	why := fmt.Sprintf("疑似安装包，%d 天未修改。请确认已安装，并保留仍需离线使用的镜像。", age)
+	if ext := strings.ToLower(filepath.Ext(path)); ext == ".exe" || ext == ".msi" {
+		why = fmt.Sprintf("Windows 安装包或程序，%d 天未修改。请先确认是否仍需使用。", age)
+	}
+	c.add(TierMeal, KindInstaller, filepath.Base(path), why, []string{path}, m.Bytes, m.Complete, m.Newest)
+}
+
+// Known stores have their own evidence requirements. An idle tool must
+// never absorb one of them through the containing directory.
+var splitTool = map[string]bool{".gradle": true, ".npm": true, ".cache": true, ".m2": true, ".cargo": true, ".bun": true}
+
+func (c *evidenceCatalog) reviewFolder(path, name string, tool bool) {
+	kind, why, days, minimum := KindIdleTool, "", idleTool, lim.tool
+	if !tool {
+		name = strings.TrimPrefix(name, ".")
+		days, minimum = idleDated, lim.dir
+		if t, ok := nameDate(name); ok && c.days(t) >= idleDated {
+			kind, why = KindDatedDir, fmt.Sprintf("名字里的日期 %s 已经过去 %d 天", t.Format("2006-01-02"), c.days(t))
+		} else if tempName.MatchString(name) {
+			kind, why = KindTempDir, "目录名像临时目录"
+		} else if m := hashSuffix.FindStringSubmatch(name); m != nil && looksLikeHash(m[2]) {
+			kind, why = KindCheckout, fmt.Sprintf("目录名带有类似提交编号的后缀 %s", m[2])
+		} else {
+			return
+		}
+	}
+	if !c.eligible(path) {
+		return
+	}
+	m := c.measure(path, nil)
+	title := short(path, c.env.Home)
+	if !m.Complete {
+		if !tool {
+			c.note("%s 太大或读不全，没法确认有没有在用，跳过", title)
+		} else if m.Bytes >= minimum {
+			c.note("%s（至少 %s）有受保护或未读完的内容，已保留", title, HumanBytes(m.Bytes))
+		}
+		return
+	}
+	age := c.days(m.Newest)
+	if m.Bytes < minimum || age < days || m.HasUserState || m.Links || tool && len(m.Repos) > 0 {
+		return
+	}
+	if tool {
+		why = fmt.Sprintf("%d 天没有任何写入，像是不再用的工具留下的。吃掉的话它的设置和记录也会一起没。", age)
+	} else {
+		why = fmt.Sprintf("%s，已有 %d 天未改动。可能含工作成果，请逐项确认。", why, age)
+	}
+	c.add(TierMaybe, kind, title, why, []string{path}, m.Bytes, true, m.Newest)
+}
+
+func (c *evidenceCatalog) movies(dir string) {
+	if !c.eligible(dir) {
+		return
+	}
+	m := c.measure(dir, nil)
+	if !m.Complete || m.Bytes < lim.media {
+		return
+	}
+	if age, ok := c.staleUse(dir, m); ok {
+		c.add(TierMaybe, KindOldMedia, short(dir, c.env.Home), fmt.Sprintf("这个视频文件夹 %d 天没动过。", age), []string{dir}, m.Bytes, true, m.Newest)
+		return
+	}
+	var g evidenceGroup
+	oldest := -1
+	for _, e := range c.readDir(dir) {
+		path := filepath.Join(dir, e.Name())
+		m := c.measure(path, nil)
+		if m.Bytes < lim.mediaChild || !m.Complete {
+			continue
+		}
+		if age, ok := c.staleUse(path, m); ok {
+			g.include(path, m)
+			if oldest < 0 || age < oldest {
+				oldest = age
+			}
+		}
+	}
+	if len(g.paths) > 0 && g.bytes >= lim.media {
+		c.add(TierMaybe, KindOldMedia, fmt.Sprintf("%s 里 %d 个旧视频", short(dir, c.env.Home), len(g.paths)),
+			fmt.Sprintf("这些文件至少 %d 天没有可查的改动或使用记录。", oldest), g.paths, g.bytes, true, g.newest)
 	}
 }
 
 // ----- dependency and build folders of stale projects
 
-func (f *finder) projectRoots() []string {
+func (env *Env) projectRoots() []string {
 	var out []string
 	for _, r := range []string{"IdeaProjects", "workspace", "work", "WorkBuddy", "cursor_work", "projects", "code", "dev", "src", "go/src"} {
-		out = append(out, f.env.rel(r))
+		out = append(out, env.rel(r))
 	}
-	for _, r := range f.env.Config.ProjectRoots {
+	for _, r := range env.Config.ProjectRoots {
 		if strings.HasPrefix(r, "~/") {
-			r = f.env.rel(r[2:])
+			r = env.rel(r[2:])
 		}
 		if r != "" {
 			if !filepath.IsAbs(r) {
-				r = f.env.rel(r)
+				r = env.rel(r)
 			}
-			if f.env.insideHome(filepath.Clean(r)) {
+			if env.insideHome(filepath.Clean(r)) {
 				out = append(out, filepath.Clean(r))
 			}
 		}
@@ -664,7 +748,7 @@ func depDir(project, dir, name string) bool {
 func (f *finder) ruleDeps() {
 	projects := map[string][]string{}
 	var order []string
-	roots := append(f.projectRoots(), f.userDropDirs()...)
+	roots := append(f.env.projectRoots(), f.userDropDirs()...)
 	roots = append(roots, f.env.rel(".local", "share"))
 	for _, root := range dedupeStrings(roots) {
 		if !f.env.canList(root) {
@@ -693,7 +777,7 @@ func (f *finder) ruleDeps() {
 				projects[parent] = append(projects[parent], p)
 				return fs.SkipDir
 			}
-			if name == ".git" || name == "node_modules" || (strings.HasPrefix(name, ".") && p != root) {
+			if name == ".git" || name == "node_modules" || partialName(name) || (strings.HasPrefix(name, ".") && p != root) {
 				return fs.SkipDir
 			}
 			if strings.Count(p, string(filepath.Separator))-base >= 5 {
@@ -706,74 +790,28 @@ func (f *finder) ruleDeps() {
 	for _, proj := range order {
 		deps := dedupeStrings(projects[proj])
 		isDep := map[string]bool{}
+		var group evidenceGroup
+		names := map[string]bool{}
+		complete := true
 		for _, d := range deps {
 			isDep[d] = true
-		}
-		var total int64
-		var newest time.Time
-		exact := true
-		names := map[string]bool{}
-		for _, d := range deps {
 			m := f.measure(d, nil)
-			total += m.Bytes
-			exact = exact && m.Complete
-			if m.Newest.After(newest) {
-				newest = m.Newest
-			}
+			group.include(d, m)
+			complete = complete && m.Complete
 			names[filepath.Base(d)] = true
 		}
-		if total < lim.deps || !exact || f.days(newest) < idleProject {
+		if group.bytes < lim.deps || !complete || f.days(group.newest) < idleProject {
 			continue
 		}
 		pm := f.measure(proj, func(p string, d fs.DirEntry) bool { return isDep[p] || d.Name() == ".git" })
-		age := min(f.days(pm.Newest), f.days(newest))
+		age := min(f.days(pm.Newest), f.days(group.newest))
 		if !pm.Complete || age < idleProject {
 			continue
 		}
-		var list []string
-		for n := range names {
-			list = append(list, n)
-		}
-		sort.Strings(list)
+		list := sortedNames(names)
 		f.add(TierMeal, KindDeps, fmt.Sprintf("%s 的依赖和编译产物", short(proj, f.env.Home)),
 			fmt.Sprintf("项目和依赖至少 %d 天没改动。发现了对应的依赖清单或构建配置，可检查后重新安装或编译 %s。", age, strings.Join(list, "、")),
-			deps, total, exact, newest)
-	}
-}
-
-// ---------------------------------------------------------------- maybes
-
-func (f *finder) ruleIdleTools() {
-	var dirs []string
-	for _, e := range f.readDir(f.env.Home) {
-		if e.IsDir() && strings.HasPrefix(e.Name(), ".") {
-			dirs = append(dirs, filepath.Join(f.env.Home, e.Name()))
-		}
-	}
-	for _, e := range f.readDir(f.env.rel(".local", "share")) {
-		if e.IsDir() {
-			dirs = append(dirs, f.env.rel(".local", "share", e.Name()))
-		}
-	}
-	for _, p := range dirs {
-		if !f.eligible(p) {
-			continue
-		}
-		m := f.measure(p, nil)
-		if m.Bytes < lim.tool {
-			continue
-		}
-		if !m.Complete {
-			f.note("%s（至少 %s）太大，%v 内没数完，没法确认是否闲置", short(p, f.env.Home), HumanBytes(m.Bytes), f.budget)
-			continue
-		}
-		age := f.days(m.Newest)
-		if age < idleTool {
-			continue
-		}
-		f.add(TierMaybe, KindIdleTool, short(p, f.env.Home),
-			fmt.Sprintf("%d 天没有任何写入，像是不再用的工具留下的。吃掉的话它的设置和记录也会一起没。", age),
-			[]string{p}, m.Bytes, true, m.Newest)
+			group.paths, group.bytes, true, group.newest)
 	}
 }
 
@@ -791,91 +829,6 @@ func (f *finder) staleUse(p string, m Measure) (int, bool) {
 		}
 	}
 	return age, true
-}
-
-func (f *finder) ruleOldMedia() {
-	for _, root := range f.userDropDirs() {
-		f.walkShallow(root, 2, func(p string, e os.DirEntry) bool {
-			if e.IsDir() {
-				return !strings.HasSuffix(e.Name(), ".app")
-			}
-			fi, err := e.Info()
-			if err != nil || fi.Size() < lim.media {
-				return false
-			}
-			m := f.measure(p, nil)
-			if age, stale := f.staleUse(p, m); stale {
-				f.add(TierMaybe, KindOldMedia, e.Name(), fmt.Sprintf("大文件，最近可查的修改或打开记录在 %d 天前。", age),
-					[]string{p}, m.Bytes, true, m.Newest)
-			}
-			return false
-		})
-	}
-	movies := f.env.rel("Movies")
-	for _, e := range f.readDir(movies) {
-		if !e.IsDir() {
-			continue
-		}
-		dir := filepath.Join(movies, e.Name())
-		if !f.eligible(dir) {
-			continue
-		}
-		m := f.measure(dir, nil)
-		if m.Bytes < lim.media || !m.Complete {
-			continue
-		}
-		if age, stale := f.staleUse(dir, m); stale {
-			f.add(TierMaybe, KindOldMedia, short(dir, f.env.Home), fmt.Sprintf("这个视频文件夹 %d 天没动过。", age), []string{dir}, m.Bytes, true, m.Newest)
-			continue
-		}
-		var paths []string
-		var total int64
-		var newest time.Time
-		var oldest = -1
-		for _, c := range f.readDir(dir) {
-			p := filepath.Join(dir, c.Name())
-			cm := f.measure(p, nil)
-			if cm.Bytes < lim.mediaChild || !cm.Complete {
-				continue
-			}
-			age, stale := f.staleUse(p, cm)
-			if !stale {
-				continue
-			}
-			paths = append(paths, p)
-			total += cm.Bytes
-			if cm.Newest.After(newest) {
-				newest = cm.Newest
-			}
-			if oldest < 0 || age < oldest {
-				oldest = age
-			}
-		}
-		if len(paths) > 0 && total >= lim.media {
-			f.add(TierMaybe, KindOldMedia, fmt.Sprintf("%s 里 %d 个旧视频", short(dir, f.env.Home), len(paths)),
-				fmt.Sprintf("这些文件至少 %d 天没有可查的改动或使用记录。", oldest), paths, total, true, newest)
-		}
-	}
-}
-
-// walkShallow calls fn for entries up to depth levels below root; fn returns
-// whether to descend into a directory.
-func (f *finder) walkShallow(root string, depth int, fn func(p string, e os.DirEntry) bool) {
-	if depth <= 0 {
-		return
-	}
-	for _, e := range f.readDir(root) {
-		if strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		p := filepath.Join(root, e.Name())
-		if f.env.isProtected(p) || e.Type()&os.ModeSymlink != 0 {
-			continue
-		}
-		if fn(p, e) && e.IsDir() {
-			f.walkShallow(p, depth-1, fn)
-		}
-	}
 }
 
 // HumanBytes formats a byte count for people.

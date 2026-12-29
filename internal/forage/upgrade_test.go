@@ -90,10 +90,11 @@ const pipPayload = "/http-v2/a/b/c/d/e/abcdef0123456789abcdef0123456789abcdef012
 func (s *activitySys) Open(string, bool) (bool, bool) { return s.busy, s.known }
 
 func TestAutoRequiresCompleteAndKnownIdle(t *testing.T) {
-	f := newFixture(t)
-	cache := "Library/Caches/pip"
-	f.file(cache+pipPayload, 64<<10)
-	dir := filepath.Dir(f.file(cache+pipPayload+".body", 1024))
+	f := idleFixture(t)
+	grantSnacks(f.env)
+	cache := consentCache
+	validGoFixture(t, f, cache, false)
+	dir := f.p(cache + "/01")
 	f.age(cache, 3)
 	f.file("Library/Caches/unknown/archive", 64<<10)
 	f.age("Library/Caches/unknown", 4)
@@ -101,8 +102,9 @@ func TestAutoRequiresCompleteAndKnownIdle(t *testing.T) {
 	f.env.Sys = sys
 	m := f.scan()
 	f.never(m, cache)
-	f.want(m, "Library/Caches/unknown", TierMaybe, KindCache)
+	f.never(m, "Library/Caches/unknown")
 	sys.known = true
+	f.want(f.scan(), "Library/Caches/unknown", TierMaybe, KindCache)
 	f.want(f.scan(), cache, TierSnack, KindCache)
 	sys.busy = true
 	r, err := Eat(f.env, nil, true)
@@ -138,7 +140,7 @@ func TestNestedAndAncestorReposAndDependencyActivity(t *testing.T) {
 		t.Fatal(err, r)
 	}
 	delete(f.sys.onlyHere, f.p(local))
-	c := f.want(f.scan(), "Desktop/sandbox", TierMeal, KindTempDir)
+	c := f.want(f.scan(), "Desktop/sandbox", TierMaybe, KindTempDir)
 	f.sys.onlyHere[f.p(local)] = "有未提交的改动"
 	r, err = Eat(f.env, []string{c.ID}, false)
 	if err != nil || len(r.Eaten) != 0 || !exists(source) {
@@ -200,6 +202,7 @@ func TestProtectAliasesAndLedgerBoundary(t *testing.T) {
 
 func TestJournalWriteFailureAndRecovery(t *testing.T) {
 	f := newFixture(t)
+	grantSnacks(f.env)
 	source := f.file("Desktop/plan.txt", 5000)
 	block := fmt.Sprintf("%s.tmp%d", f.env.ledgerPath(), os.Getpid())
 	if err := os.MkdirAll(block, 0700); err != nil {
@@ -262,6 +265,7 @@ func TestJournalWriteFailureAndRecovery(t *testing.T) {
 
 func TestRestoreConflictBatchAndDigestAccounting(t *testing.T) {
 	f := newFixture(t)
+	grantSnacks(f.env)
 	src := f.file("Desktop/plan.txt", 5000, 'a')
 	other := f.file("Desktop/note.txt", 700, 'z')
 	r, err := Feed(f.env, []string{src, other})
@@ -295,7 +299,7 @@ func TestPartialRestoreOnlyCountsRemainingBytes(t *testing.T) {
 	f.file("Desktop/test.html", 8000)
 	f.file("Desktop/test.txt", 16000)
 	f.age("Desktop", 30)
-	c := f.want(f.scan(), "Desktop/test.html", TierMeal, KindAIReport)
+	c := f.want(f.scan(), "Desktop/test.html", TierMaybe, KindAIReport)
 	r, err := Eat(f.env, []string{c.ID}, false)
 	if err != nil || len(r.Eaten) != 1 || len(r.Eaten[0].Bites) != 2 {
 		t.Fatal(r, err)
@@ -312,9 +316,10 @@ func TestPartialRestoreOnlyCountsRemainingBytes(t *testing.T) {
 }
 
 func TestRestoredAndIgnoredPreferences(t *testing.T) {
-	f := newFixture(t)
-	cache := "Library/Caches/pip"
-	f.file(cache+pipPayload, 64<<10)
+	f := idleFixture(t)
+	grantSnacks(f.env)
+	cache := consentCache
+	validGoFixture(t, f, cache, false)
 	f.age(cache, 3)
 	f.scan()
 	r, err := Eat(f.env, nil, true)
@@ -325,7 +330,7 @@ func TestRestoredAndIgnoredPreferences(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.never(f.scan(), cache)
-	f.file(cache+pipPayload, 100<<10)
+	compilerFixtureFile(f, cache+"/trim.txt", "1830000000", 0)
 	f.age(cache, 4)
 	f.want(f.scan(), cache, TierMaybe, KindCache)
 	p := "Downloads/tool.dmg"
@@ -350,6 +355,7 @@ func TestRestoredAndIgnoredPreferences(t *testing.T) {
 
 func TestLegacyEntryAndOrphanAudit(t *testing.T) {
 	f := newFixture(t)
+	grantSnacks(f.env)
 	stored := f.file(".dustkeeper-pet/stomach/legacy/000-note.txt", 100)
 	original := f.p("Desktop/note.txt")
 	old := Entry{ID: "legacy", Title: "note.txt", State: StateInStomach, DigestAt: time.Now().Add(-time.Hour), Bites: []Bite{{Orig: original, Stored: stored, Bytes: 100}}}
@@ -425,6 +431,7 @@ func TestSpaceInventoryComparesLikeForLike(t *testing.T) {
 
 func TestDuplicateSavedWhenKeeperVanishesBeforeExpiry(t *testing.T) {
 	f := newFixture(t)
+	grantSnacks(f.env)
 	orig := f.file("Downloads/invoice.pdf", 8<<10)
 	f.file("Downloads/invoice (1).pdf", 8<<10)
 	f.age("Downloads", 20)
@@ -450,9 +457,10 @@ func TestDuplicateSavedWhenKeeperVanishesBeforeExpiry(t *testing.T) {
 
 func TestReadOnlyCacheStateAndLock(t *testing.T) {
 	f := newFixture(t)
+	grantSnacks(f.env)
 	f.file("Library/Caches/JetBrains/LocalHistory/changes", 64<<10)
 	f.age("Library/Caches/JetBrains", 10)
-	f.want(f.scan(), "Library/Caches/JetBrains", TierMaybe, KindCache)
+	f.never(f.scan(), "Library/Caches/JetBrains")
 	unlock, err := f.env.lock()
 	if err != nil {
 		t.Fatal(err)
@@ -478,8 +486,21 @@ func TestLegacyManualDigestAndHomeAlias(t *testing.T) {
 		t.Fatal(err, list)
 	}
 	d, err := Digest(f.env, []string{"old"})
-	if err != nil || len(d.Digested) != 1 || len(d.Errors) != 0 || d.Bytes != 8000 || exists(stored) {
+	// A legacy record without a staged identity cannot authorize removal,
+	// even when explicitly selected. Preserve the user's way back instead.
+	if err != nil || len(d.Digested) != 0 || len(d.Errors) != 1 || d.Errors[0].Why != restoreOnlyReason || d.Bytes != 0 || !exists(stored) {
 		t.Fatal(err, d)
+	}
+	before, err := os.ReadFile(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, skips, err := Spit(f.env, "old"); err != nil || len(skips) != 0 || exists(stored) {
+		t.Fatal("legacy restore", err, skips)
+	}
+	after, err := os.ReadFile(e.Bites[0].Orig)
+	if err != nil || len(before) != 8000 || string(before) != string(after) {
+		t.Fatal("legacy restore lost data", err)
 	}
 
 	alias := filepath.Join(t.TempDir(), "alias")

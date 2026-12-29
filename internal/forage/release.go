@@ -2,6 +2,7 @@ package forage
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
@@ -44,8 +45,13 @@ func releaseTime(id string) (time.Time, string, error) {
 	stamp, other, ok := strings.Cut(id, ".")
 	key, digest, marked := strings.Cut(other, ".")
 	ns, err := strconv.ParseInt(stamp, 36, 64)
-	if !ok || !marked || err != nil || len(key) != 20 || len(digest) != 32 {
-		return time.Time{}, "", errors.New("请选择本次盘点中可清理的缓存")
+	invalid := errors.New("请选择本次盘点中可清理的缓存")
+	if !ok || !marked || err != nil || ns <= 0 || strconv.FormatInt(ns, 36) != stamp || len(key) != 20 || len(digest) != 32 {
+		return time.Time{}, "", invalid
+	}
+	fields := key + digest
+	if _, err := hex.DecodeString(fields); err != nil || strings.ToLower(fields) != fields {
+		return time.Time{}, "", invalid
 	}
 	return time.Unix(0, ns), key, nil
 }
@@ -71,18 +77,20 @@ func Release(env *Env, ids []string) (*ReleaseResult, error) {
 	}
 	res := &ReleaseResult{Skipped: []ReleaseSkip{}}
 	skip := func(id, why string) { res.Skipped = append(res.Skipped, ReleaseSkip{ID: id, Why: why}) }
-	want := map[string]string{}
+	var want []manifestID
+	keys := map[string]bool{}
 	for _, id := range dedupeStrings(ids) {
-		_, key, err := releaseTime(id)
+		at, key, err := releaseTime(id)
 		if err != nil {
 			skip(id, err.Error())
 			continue
 		}
-		if releaseExpired(id, env.Now()) {
+		if now := env.Now(); now.Before(at) || now.Sub(at) > releaseLifetime {
 			skip(id, "盘点结果已过期，请重新盘点")
 			continue
 		}
-		want[id] = key
+		keys[key] = true
+		want = append(want, manifestID{id, key, at})
 	}
 	if len(want) == 0 {
 		return res, nil
@@ -97,31 +105,18 @@ func Release(env *Env, ids []string) (*ReleaseResult, error) {
 		return nil, err
 	}
 	env.choices.rememberRestores(ledger)
-	targets := map[string]diskTarget{}
-	for _, t := range env.diskTargets(time.Now().Add(15 * time.Second)) {
-		if t.format != "" {
-			targets[pathID(t.path)] = t
-		}
-	}
+	scope := diskBatch{need: map[byte]map[string]bool{'h': keys}}
+	sources := env.resolveDisk(scope, ledger, time.Now().Add(15*time.Second), 0)
 	var chosen []Candidate
-	for _, id := range dedupeStrings(ids) {
-		key, ok := want[id]
-		if !ok {
+	for _, v := range want {
+		t := sources[v.key].cache
+		m, why := env.selectedCache(t, v, time.Now().Add(15*time.Second))
+		if why != "" {
+			skip(v.id, why)
 			continue
 		}
-		t, listed := targets[key]
-		if !listed || env.isProtected(t.path) || !plainPath(t.path, false) {
-			skip(id, "缓存位置已变化或受保护")
-			continue
-		}
-		m := env.measurePath(t.path, time.Now().Add(15*time.Second), nil)
-		at, _, _ := releaseTime(id)
-		if !m.Complete || releaseID(at, m) != id {
-			skip(id, "缓存已变化或无法完整核对，请重新盘点")
-			continue
-		}
-		delete(targets, key)
-		chosen = append(chosen, cacheCandidate(t, m, id, "手动确认清理的闲置缓存"))
+		delete(sources, v.key)
+		chosen = append(chosen, cacheCandidate(t, m, v.id, "手动确认清理的闲置缓存"))
 	}
 	if len(chosen) == 0 {
 		return res, nil
@@ -131,8 +126,8 @@ func Release(env *Env, ids []string) (*ReleaseResult, error) {
 
 // The caller holds the mutation lock. serve rechecks identity, format,
 // activity, idle age and protection immediately before staging.
-func releaseChosen(env *Env, chosen []Candidate, res *ReleaseResult, allowed func() bool) (*ReleaseResult, error) {
-	staged, err := serve(env, nil, chosen, nil)
+func releaseChosen(env *Env, chosen []Candidate, res *ReleaseResult, grant *autoGrant) (*ReleaseResult, error) {
+	staged, err := serveWithGrant(env, nil, chosen, nil, grant)
 	if err != nil {
 		return nil, err
 	}
@@ -144,18 +139,23 @@ func releaseChosen(env *Env, chosen []Candidate, res *ReleaseResult, allowed fun
 	if len(staged.Eaten) == 0 {
 		return res, nil
 	}
+	if env.step != nil {
+		env.step.staged = true
+	}
 	var fresh []string
 	orig := map[string]string{}
 	for _, entry := range staged.Eaten {
 		fresh = append(fresh, entry.ID)
 		orig[entry.ID] = entry.CandidateID
 	}
-	d, err := digestLocked(env, fresh, allowed)
-	if err != nil {
-		return nil, err
+	d, err := digestLocked(env, fresh, grant, staged.Eaten)
+	if d != nil {
+		res.DeletedCount, res.DeletedBytes = len(d.Digested), d.Bytes
+		res.FreeChange = d.FreeChange
 	}
-	res.DeletedCount, res.DeletedBytes = len(d.Digested), d.Bytes
-	res.FreeChange = d.FreeChange
+	if err != nil {
+		return res, err
+	}
 	for _, issue := range d.Errors {
 		res.Skipped = append(res.Skipped, ReleaseSkip{ID: orig[issue.ID], Why: issue.Why + "，已暂停删除，可在胃里查看"})
 	}

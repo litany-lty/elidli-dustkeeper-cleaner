@@ -3,8 +3,9 @@
  "characters": {
   "whale-girl-q": {
    "name": "鲸鱼娘",
-   "credit": "AI 二创（Nano Banana 3）· 设定：上善 / ZipZipPipe",
+   "credit": "AI 二创（Nano Banana 3、OpenAI ImageGen）· 设定：上善 / ZipZipPipe",
    "meta": {
+    "revision": 2,
     "cell": 384,
     "mouth": [
      0.48,
@@ -158,10 +159,10 @@
     },
     "sleep": {
      "sheet": "sleep.png",
-     "frames": 4,
+     "frames": 1,
      "fps": 1,
      "playback": "loop",
-     "foot": 0.036
+     "foot": 0.044
     },
     "wake": {
      "sheet": "wake.png",
@@ -238,35 +239,35 @@
      "frames": 4,
      "fps": 2.2,
      "playback": "loop",
-     "foot": 0.026
+     "foot": 0.029
     },
     "think": {
      "sheet": "think.png",
      "frames": 4,
      "fps": 1.3,
      "playback": "loop",
-     "foot": 0.029
+     "foot": 0.026
     },
     "listen": {
      "sheet": "listen.png",
      "frames": 4,
      "fps": 1.4,
      "playback": "loop",
-     "foot": 0.031
+     "foot": 0.029
     },
     "dizzy": {
      "sheet": "dizzy.png",
      "frames": 4,
      "fps": 4,
      "playback": "loop",
-     "foot": 0.018
+     "foot": 0.031
     },
     "sulk": {
      "sheet": "sulk.png",
      "frames": 4,
      "fps": 1.2,
      "playback": "loop",
-     "foot": 0.026
+     "foot": 0.018
     },
     "tickle": {
      "sheet": "tickle.png",

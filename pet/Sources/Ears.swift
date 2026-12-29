@@ -6,10 +6,29 @@ import Foundation
 /// 2.0). Nothing leaves the Mac and it costs nothing; the model (about 1 GB) is
 /// downloaded once, when you first want to talk to her.
 ///
-/// The build links sherpa-onnx when it could fetch it (SHERPA is then defined);
+/// The build links sherpa-onnx only with verified local inputs (SHERPA is then defined);
 /// without it she has no ears and you type.
-final class Ears: NSObject, URLSessionDownloadDelegate {
-    static let shared = Ears()
+final class Ears: NSObject {
+    private static weak var loaded:Ears?
+    static let shared:Ears = {
+        let value=Ears()
+        loaded=value
+        return value
+    }()
+    // Never load an audio engine in response to pressure. The serial model
+    // queue guarantees that an in-flight decode or synthesis finishes first.
+    static func releaseIdleModel() {
+        #if SHERPA
+        guard let owner=loaded,!owner.listening,let job=owner.unload,!job.isCancelled else{return}
+        owner.unload=nil
+        job.cancel()
+        owner.queue.async { [weak owner] in
+            guard let owner,let engine=owner.recognizer else{return}
+            SherpaOnnxDestroyOfflineRecognizer(engine)
+            owner.recognizer=nil
+        }
+        #endif
+    }
 
     enum End { case pause, clicked, long, nothing, failed }
 
@@ -33,68 +52,8 @@ final class Ears: NSObject, URLSessionDownloadDelegate {
             .allSatisfy { fm.fileExists(atPath: Self.modelDir.appendingPathComponent($0).path) }
     }
 
-    // MARK: - the model, downloaded once
-
-    private(set) var downloading = false
-    private var onProgress: ((Double) -> Void)?
-    private var onDownloaded: ((Bool) -> Void)?
-    private var session: URLSession?
-
-    func download(progress: @escaping (Double) -> Void, done: @escaping (Bool) -> Void) {
-        guard !downloading else { return }
-        downloading = true
-        onProgress = progress
-        onDownloaded = done
-        try? FileManager.default.createDirectory(at: Self.dir, withIntermediateDirectories: true)
-        let s = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
-        session = s
-        s.downloadTask(with: Self.modelURL).resume()
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
-                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        guard totalBytesExpectedToWrite > 0 else { return }
-        onProgress?(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        // The temporary file goes away when this returns: move it first.
-        let archive = Self.dir.appendingPathComponent("model.tar.bz2")
-        try? FileManager.default.removeItem(at: archive)
-        let code = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
-        guard code == 200, (try? FileManager.default.moveItem(at: location, to: archive)) != nil else {
-            finishDownload(false)
-            return
-        }
-        DispatchQueue.global(qos: .utility).async {
-            let tar = Process()
-            tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-            tar.arguments = ["-xjf", archive.path, "-C", Self.dir.path]
-            do {
-                try tar.run()
-                tar.waitUntilExit()
-            } catch {}
-            try? FileManager.default.removeItem(at: archive)
-            // The test recordings are not needed.
-            try? FileManager.default.removeItem(at: Self.modelDir.appendingPathComponent("test_wavs"))
-            DispatchQueue.main.async { self.finishDownload(self.modelReady) }
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if error != nil { finishDownload(false) }
-    }
-
-    private func finishDownload(_ ok: Bool) {
-        guard downloading else { return }
-        downloading = false
-        session?.finishTasksAndInvalidate()
-        session = nil
-        let done = onDownloaded
-        onDownloaded = nil
-        onProgress = nil
-        done?(ok)
-    }
+    lazy var installer=SpeechDownload(source:Self.modelURL,root:Self.dir,
+        unused:Self.modelDir.appendingPathComponent("test_wavs")) { [weak self] in self?.modelReady==true }
 
     // MARK: - the microphone
 

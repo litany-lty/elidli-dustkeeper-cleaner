@@ -18,6 +18,7 @@ import (
 // Measure holds the inventory used for both the menu and the space report.
 // Tree is a change detector, never evidence that two files have equal bytes.
 type Measure struct {
+	profile        *cacheComposition
 	Bytes          int64
 	Length         int64
 	Files          int
@@ -30,6 +31,16 @@ type Measure struct {
 	Links          bool
 	UnknownContent bool
 	NewestChange   time.Time
+	otherOwner     bool
+	coldBytes      int64
+	coldFiles      int
+}
+
+func (m Measure) lastChange() time.Time {
+	if m.NewestChange.After(m.Newest) {
+		return m.NewestChange
+	}
+	return m.Newest
 }
 
 func diskBytes(info fs.FileInfo) int64 {
@@ -52,7 +63,7 @@ func fingerprint(p string) (Fingerprint, error) {
 
 func filePrint(p string, fi fs.FileInfo) Fingerprint {
 	st := fi.Sys().(*syscall.Stat_t)
-	return Fingerprint{ChangeNS: changeTime(st), Path: p, ModTime: fi.ModTime(), Size: fi.Size(), IsDir: fi.IsDir(), Device: uint64(st.Dev), Inode: uint64(st.Ino)}
+	return Fingerprint{ChangeNS: changeTime(st), Path: p, ModTime: fi.ModTime(), Size: fi.Size(), IsDir: fi.IsDir(), Device: fileDevice(st.Dev), Inode: uint64(st.Ino)}
 }
 
 func (fp Fingerprint) sameObject(other Fingerprint) bool {
@@ -76,7 +87,7 @@ func (e *Env) measurePath(p string, deadline time.Time, skip func(string, fs.Dir
 	return measureTree(p, deadline, skip, cacheFormatFor(rel), nil)
 }
 
-func measureTree(root string, deadline time.Time, skip func(string, fs.DirEntry) bool, format cacheFormat, links map[fileKey]bool) Measure {
+func measureTree(root string, deadline time.Time, skip func(string, fs.DirEntry) bool, format cacheFormat, links map[fileKey]bool, inventoryAt ...time.Time) Measure {
 	var pyCache, pyParent *os.Root
 	var parentDir string
 	if format == pythonBytecode {
@@ -93,6 +104,9 @@ func measureTree(root string, deadline time.Time, skip func(string, fs.DirEntry)
 		}()
 	}
 	m := Measure{Complete: true}
+	if len(inventoryAt) == 1 && format == "" && links != nil {
+		m.profile = &cacheComposition{bins: map[string]int64{}}
+	}
 	h := sha256.New()
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || !utf8.ValidString(p) || (!deadline.IsZero() && time.Now().After(deadline)) {
@@ -108,10 +122,13 @@ func measureTree(root string, deadline time.Time, skip func(string, fs.DirEntry)
 			return fs.SkipAll
 		}
 		st := fi.Sys().(*syscall.Stat_t)
+		if st.Uid != uint32(os.Getuid()) {
+			m.otherOwner = true
+		}
 		if p == root {
 			m.Print = filePrint(p, fi)
 		}
-		if uint64(st.Dev) != m.Print.Device || fi.IsDir() && (fi.Mode().Perm()&0444 == 0 || fi.Mode().Perm()&0111 == 0) {
+		if fileDevice(st.Dev) != m.Print.Device || fi.IsDir() && (fi.Mode().Perm()&0444 == 0 || fi.Mode().Perm()&0111 == 0) {
 			m.Complete = false
 			return fs.SkipAll
 		}
@@ -122,8 +139,14 @@ func measureTree(root string, deadline time.Time, skip func(string, fs.DirEntry)
 			if format != pythonBytecode || !fi.IsDir() || !pythonCookieModule(rel) {
 				m.HasUserState = true
 			}
+		case "session", "sessions.json", "settings", "backups", "backup", "pending", "update.zip":
+			m.HasUserState = true
 		case "localhistory", "local history", "sessions", "session storage", "local storage", "indexeddb",
 			"login data", "bookmarks", "keychain", "preferences", "history", "settings.json", ".hg", ".svn":
+			m.HasUserState = true
+		}
+		switch filepath.Ext(name) {
+		case ".gguf", ".safetensors", ".mlpackage", ".mlmodel", ".app", ".sqlite", ".sqlite3":
 			m.HasUserState = true
 		}
 		if name == ".git" {
@@ -189,11 +212,21 @@ func measureTree(root string, deadline time.Time, skip func(string, fs.DirEntry)
 			m.Unsafe = "包含特殊文件，无法安全移动"
 		}
 		if links != nil && st.Nlink > 1 {
-			key := fileKey{uint64(st.Dev), uint64(st.Ino)}
+			key := fileKey{fileDevice(st.Dev), uint64(st.Ino)}
 			if links[key] {
 				return nil
 			}
 			links[key] = true
+		}
+		// Reuse the directory walk. Recent metadata is a veto; an old
+		// timestamp is only a clue and must never mint a release selector.
+		if len(inventoryAt) == 1 && fi.Mode().IsRegular() && format != "" && !m.UnknownContent &&
+			inventoryAt[0].Sub(fi.ModTime()) >= 30*24*time.Hour && inventoryAt[0].Sub(time.Unix(0, ctime)) >= 30*24*time.Hour {
+			m.coldBytes += diskBytes(fi)
+			m.coldFiles++
+		}
+		if m.profile != nil && fi.Mode().IsRegular() {
+			m.profile.sample(rel, fi, inventoryAt[0])
 		}
 		m.Files++
 		m.Bytes += diskBytes(fi)

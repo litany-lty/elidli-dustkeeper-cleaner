@@ -25,7 +25,7 @@ func TestPressureThresholdAndOptIn(t *testing.T) {
 	if err != nil || r.Ran || !exists(file) || exists(f.env.DataDir) {
 		t.Fatal(r, err)
 	}
-	f.env.Config.AutoRelief = true
+	grantRelief(f.env)
 	r, err = relieve(f.env, time.Second, func() bool { return false })
 	if err != nil || r.Ran || !exists(file) || exists(f.env.DataDir) {
 		t.Fatal(r, err)
@@ -34,8 +34,10 @@ func TestPressureThresholdAndOptIn(t *testing.T) {
 
 func TestReliefDeletesOnlyVerifiedCaches(t *testing.T) {
 	f := idleFixture(t)
-	f.env.Config.AutoRelief = true
-	cache := f.file(chromeFile, 64<<10)
+	grantRelief(f.env)
+	f.python39(renewalSample)
+	cache := f.p(renewalSample)
+	validGoFixture(t, f, consentCache, false)
 	pip := f.file(".cache/pip"+pipPayload, 32<<10)
 	keep := []string{
 		f.file("Library/Caches/pip/notes.txt", 24<<10),
@@ -46,6 +48,7 @@ func TestReliefDeletesOnlyVerifiedCaches(t *testing.T) {
 		f.file("Documents/ChatGPT/movie/work/frame.png", 24<<10),
 		f.file(".m2/repository/pkg/only.jar", 24<<10),
 		f.file("Library/Caches/Google/Chrome/Profile 2/GPUCache/data_1", 24<<10),
+		pip, f.file(chromeFile, 64<<10),
 	}
 	f.env.Config.Protect = []string{".cache/cycles/kernels"}
 	if err := os.Link(keep[7], f.p("shared")); err != nil {
@@ -53,7 +56,7 @@ func TestReliefDeletesOnlyVerifiedCaches(t *testing.T) {
 	}
 	low := func() bool { return true }
 	r, err := relieve(f.env, 5*time.Second, low)
-	if err != nil || !r.Ran || r.DeletedCount != 2 || r.DeletedBytes < 96<<10 || exists(cache) || exists(pip) || r.FreeChange == nil {
+	if err != nil || !r.Ran || r.DeletedCount != 2 || r.DeletedBytes < 96<<10 || exists(cache) || exists(f.p(consentCache)) || r.FreeChange == nil {
 		t.Fatal(r, err)
 	}
 	for _, p := range keep {
@@ -69,8 +72,9 @@ func TestReliefDeletesOnlyVerifiedCaches(t *testing.T) {
 
 func TestReliefRechecksPressureBeforeRemoval(t *testing.T) {
 	f := idleFixture(t)
-	f.env.Config.AutoRelief = true
-	p := f.file(chromeFile, 32<<10)
+	grantRelief(f.env)
+	f.python39(renewalSample)
+	p := f.p(renewalSample)
 	// Simulate other software freeing the volume after the reversible move.
 	r, err := relieve(f.env, 5*time.Second, func() bool { return exists(p) })
 	if err != nil || r.DeletedCount != 0 || len(r.Skipped) != 1 {
@@ -79,6 +83,14 @@ func TestReliefRechecksPressureBeforeRemoval(t *testing.T) {
 	staged, err := InStomach(f.env)
 	if err != nil || len(staged) != 1 || !staged[0].DigestPaused || !exists(staged[0].Bites[0].Stored) {
 		t.Fatal(staged, err)
+	}
+	// Renewed pressure must not resume a previous attempt, even with
+	// the same opt-in. Only a different live cache can be released.
+	validGoFixture(t, f, consentCache, false)
+	fresh := f.p(consentCache)
+	r, err = relieve(f.env, 5*time.Second, func() bool { return true })
+	if err != nil || r.DeletedCount != 1 || exists(fresh) || !exists(staged[0].Bites[0].Stored) {
+		t.Fatal(err, r)
 	}
 	if _, _, err := Spit(f.env, staged[0].ID); err != nil || !exists(p) {
 		t.Fatal(err)
@@ -91,8 +103,9 @@ func TestReliefRechecksPressureBeforeRemoval(t *testing.T) {
 
 func TestReliefHonorsActivityAgeAndLock(t *testing.T) {
 	f := newFixture(t)
-	f.env.Config.AutoRelief = true
-	p := f.file(chromeFile, 32<<10)
+	grantRelief(f.env)
+	f.python39(renewalSample)
+	p := f.p(renewalSample)
 	low := func() bool { return true }
 	check := func() {
 		t.Helper()
@@ -121,8 +134,9 @@ func TestReliefHonorsActivityAgeAndLock(t *testing.T) {
 
 func TestReliefNeverExpiresUnconfirmedEntries(t *testing.T) {
 	f := idleFixture(t)
-	f.env.Config.AutoRelief = true
-	f.file("Library/Caches/pip"+pipPayload, 32<<10)
+	grantRelief(f.env)
+	grantSnacks(f.env)
+	validGoFixture(t, f, consentCache, false)
 	path := f.file("Downloads/proof.mov", 32<<10)
 	fed, err := Feed(f.env, []string{path})
 	if err != nil || len(fed.Eaten) != 1 || !fed.Eaten[0].DigestPaused {
@@ -144,15 +158,25 @@ func TestReliefNeverExpiresUnconfirmedEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err := relieve(f.env, 5*time.Second, func() bool { return true })
-	if err != nil || r.DeletedCount != 1 || exists(snacks.Eaten[0].Bites[0].Stored) {
+	if err != nil || r.DeletedCount != 0 || !exists(snacks.Eaten[0].Bites[0].Stored) {
 		t.Fatal(err, r)
 	}
 	d, err := Digest(f.env, nil)
 	if err != nil || len(d.Digested) != 0 || !exists(fed.Eaten[0].Bites[0].Stored) {
 		t.Fatal(err, d)
 	}
-	if status := GetStatus(f.env).Stomach; status.Paused != 1 || status.NextDigestAt != nil {
+	if status := GetStatus(f.env).Stomach; status.Paused != 1 || status.NextDigestAt == nil || !status.NextDigestAt.Equal(snacks.Eaten[0].DigestAt) {
 		t.Fatal(status)
+	}
+	// Even after the recovery window only the normal timer can expire it.
+	f.env.Now = func() time.Time { return snacks.Eaten[0].DigestAt.Add(time.Minute) }
+	r, err = relieve(f.env, 5*time.Second, func() bool { return true })
+	if err != nil || r.DeletedCount != 0 || !exists(snacks.Eaten[0].Bites[0].Stored) {
+		t.Fatal(err, r)
+	}
+	d, err = Digest(f.env, nil)
+	if err != nil || len(d.Digested) != 1 || d.Digested[0].ID != snacks.Eaten[0].ID || !exists(fed.Eaten[0].Bites[0].Stored) {
+		t.Fatal(err, d)
 	}
 	d, err = Digest(f.env, []string{fed.Eaten[0].ID})
 	if err != nil || len(d.Digested) != 1 || exists(fed.Eaten[0].Bites[0].Stored) {

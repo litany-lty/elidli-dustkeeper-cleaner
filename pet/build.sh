@@ -3,12 +3,16 @@
 #   bash pet/build.sh            只构建到 pet/build/DustkeeperPet.app
 #   bash pet/build.sh --install  构建后装到 ~/Applications 并启动
 # 需要 Xcode 命令行工具（swiftc）。需要 Go 从源码编译配套的清理引擎。
-set -uo pipefail
+set -euo pipefail
+umask 022
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 OUT="pet/build"
-APP="$OUT/DustkeeperPet.app"
+case "$#/${1:-}" in 0/|1/--install) ;; *) echo '用法 bash pet/build.sh [--install]' >&2; exit 2 ;; esac
+[ ! -L "$OUT" ] || exit 1
 mkdir -p "$OUT"
+STAGE="$(mktemp -d "$OUT/.compile.XXXXXXXX")"
+APP="$STAGE/DustkeeperPet.app"
 LOG="$OUT/build.log"
 {
 echo "== 构建开始 $(date '+%F %T')  $(sw_vers -productVersion 2>/dev/null) $(uname -m)"
@@ -17,7 +21,6 @@ fail() { echo "!! $*"; echo "== 构建失败"; exit 1; }
 
 command -v swiftc >/dev/null || fail "找不到 swiftc。先运行：xcode-select --install"
 
-rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 CLI="$APP/Contents/Resources/dustkeeper-pet"
@@ -25,35 +28,23 @@ command -v go >/dev/null || fail "需要 Go 编译配套的清理引擎"
 CGO_ENABLED=0 go build -trimpath -o "$CLI" ./cmd/dustkeeper-pet || fail "清理引擎编译失败"
 echo "== dustkeeper-pet：用 $(go version | awk '{print $3}') 从源码编译"
 
+HOST="$APP/Contents/Resources/whale-task"
+CGO_ENABLED=0 go build -trimpath -o "$HOST" ./cmd/whale-task || fail "任务托管编译失败"
+codesign --force -s - "$HOST" || fail "任务托管签名失败"
+
 ARCH="$(uname -m)"
 
-# 语音输入：她的耳朵用 sherpa-onnx 在本机跑阿里千问开源的 Qwen3-ASR（都是 Apache 2.0）。
-# 第一次构建时下载 sherpa-onnx 的 macOS 动态库（几十 MB，放在 pet/vendor，以后复用）；
-# 下不下来也照样构建，只是没有语音输入。模型（约 1 GB）在第一次双击她时才下载。
+# Speech is optional. Use only the previously verified local native inputs.
+# The source archive never contains a native runtime or a voice model.
 SHERPA="pet/vendor/sherpa-onnx"
 HDR="$SHERPA/include/sherpa-onnx/c-api/c-api.h"
-if [ ! -f "$HDR" ]; then
-  echo "== 下载 sherpa-onnx（语音识别运行库，只下这一次）"
-  rel=$(curl -fsSL --max-time 30 https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest 2>/dev/null)
-  url=$(printf '%s' "$rel" | grep -oE '"browser_download_url": *"[^"]*osx-universal2-shared\.tar\.bz2"' | head -1 | sed -E 's/.*"(https[^"]+)"/\1/')
-  if [ -z "$url" ]; then
-    url=$(printf '%s' "$rel" | grep -oE '"browser_download_url": *"[^"]*osx-(universal2|arm64)-shared[^"]*\.tar\.bz2"' | head -1 | sed -E 's/.*"(https[^"]+)"/\1/')
-  fi
-  if [ -n "$url" ] && curl -fL --max-time 900 --progress-bar "$url" -o "$OUT/sherpa.tar.bz2"; then
-    mkdir -p "$SHERPA" && tar -xjf "$OUT/sherpa.tar.bz2" -C "$SHERPA" --strip-components 1
-  fi
-  rm -f "$OUT/sherpa.tar.bz2"
-  if [ -f "$HDR" ]; then
-    echo "== sherpa-onnx 下好了：$(basename "$url")"
-  else
-    echo "== sherpa-onnx 没下下来，这次不带语音输入（网络好了再构建一次就有）"
-    rm -rf "$SHERPA"
-  fi
+if [ -d "$SHERPA" ]; then
+  (cd "$SHERPA" && shasum -a 256 -c "$ROOT/pet/voice.sha256") || fail "语音组件与校验表不符，停止构建"
 fi
 
 BIN="$APP/Contents/MacOS/DustkeeperPet"
 build_swift() {
-  swiftc -O -swift-version 5 -target "$ARCH-apple-macos13.0" -module-name DustkeeperPet -o "$BIN" "$@" pet/Sources/*.swift
+  swiftc -O -whole-module-optimization -num-threads 3 -swift-version 5 -target "$ARCH-apple-macos13.0" -module-name DustkeeperPet -o "$BIN" "$@" pet/Sources/*.swift
 }
 EARS=0
 if [ -f "$HDR" ] && grep -q qwen3_asr "$HDR" && [ -f "$SHERPA/lib/libsherpa-onnx-c-api.dylib" ]; then
@@ -68,29 +59,37 @@ if [ -f "$HDR" ] && grep -q qwen3_asr "$HDR" && [ -f "$SHERPA/lib/libsherpa-onnx
 fi
 if [ "$EARS" = 1 ]; then
   mkdir -p "$APP/Contents/Frameworks"
-  cp -a "$SHERPA"/lib/*.dylib "$APP/Contents/Frameworks/"
-  # The libraries find each other next to themselves; the app finds them in Frameworks.
-  for f in "$APP/Contents/Frameworks/"*.dylib; do
-    [ -L "$f" ] && continue
-    install_name_tool -id "@rpath/$(basename "$f")" "$f" 2>/dev/null
-    install_name_tool -add_rpath @loader_path "$f" 2>/dev/null
-    otool -L "$f" | awk 'NR>1 {print $1}' | grep -E 'sherpa|onnxruntime' | grep -v '^@' | while read -r dep; do
-      install_name_tool -change "$dep" "@rpath/$(basename "$dep")" "$f"
-    done
+  for lib in libonnxruntime libsherpa-onnx-c-api libsherpa-onnx-cxx-api; do
+    f="$APP/Contents/Frameworks/$lib.dylib"
+    cp "$SHERPA/lib/$lib.dylib" "$f"
+    install_name_tool -id "@rpath/$lib.dylib" "$f"
+    if ! otool -l "$f" | grep 'path @loader_path ' >/dev/null; then
+      install_name_tool -add_rpath @loader_path "$f"
+    fi
   done
-  otool -L "$BIN" | awk 'NR>1 {print $1}' | grep -E 'sherpa|onnxruntime' | grep -v '^@' | while read -r dep; do
-    install_name_tool -change "$dep" "@rpath/$(basename "$dep")" "$BIN"
-  done
-  echo "== 语音（听写、说话）：已带上（sherpa-onnx $(sed -n 's/.*SHERPA_ONNX_VERSION_STR *"\([^"]*\)".*/\1/p' "$HDR" | head -1)，$(du -sh "$APP/Contents/Frameworks" | awk '{print $1}')）"
+  echo "== 语音运行库已校验并打包"
 else
   build_swift || fail "Swift 编译失败（错误在上面）"
   echo "== 语音输入：这次没带"
 fi
 
 cp pet/Info.plist "$APP/Contents/Info.plist"
-cp -R pet/assets/whale-girl "$APP/Contents/Resources/whale-girl"
+install -m 755 pet/GitHubLogin.command "$APP/Contents/Resources/GitHubLogin.command"
+cp pet/TASKS.md pet/task_links.py pet/task_bridge.mjs "$APP/Contents/Resources/"
+cp pet/RESOURCES.md pet/resource_provider.py pet/whale_task.py "$APP/Contents/Resources/"
+cp pet/GO-LICENSES.txt "$APP/Contents/Resources/GO-LICENSES.txt"
+cp LICENSE "$APP/Contents/Resources/LICENSE.txt" || fail "缺少代码许可"
+cp pet/assets/LICENSE.md "$APP/Contents/Resources/ASSET-LICENSE.md" || fail "缺少素材许可"
+copy_art() {
+  local dest="$APP/Contents/Resources/$1"
+  mkdir -p "$dest"
+  cp "pet/assets/$1"/{manifest.json,CREDITS.md,*.png} "$dest/"
+}
+mkdir -p "$APP/Contents/Resources/pantry"
+cp pet/assets/pantry/menu.png "$APP/Contents/Resources/pantry/menu.png" || fail "缺少食物图鉴"
+copy_art whale-girl
 if [ -f pet/assets/whale-girl-q/manifest.json ]; then
-  cp -R pet/assets/whale-girl-q "$APP/Contents/Resources/whale-girl-q"
+  copy_art whale-girl-q
   echo "== 全身 Q 版素材已打包（$(ls pet/assets/whale-girl-q/*.png | wc -l | tr -d ' ') 个动作，$(du -sh pet/assets/whale-girl-q | awk '{print $1}')）"
 fi
 if [ -f pet/brain/pet-brain.ts ]; then
@@ -103,15 +102,43 @@ codesign --force --deep -s - "$APP" || fail "签名失败"
 # Name the app by its bundle id (not by this build's hash), so permissions she was
 # given (calendar…) still hold after a rebuild.
 codesign --force -s - -r='designated => identifier "com.litany.dustkeeper.pet"' "$APP" || fail "签名失败"
-echo "== 构建完成：$ROOT/$APP"
+codesign --verify --strict --deep "$APP"
+"$CLI" version
+# Use a sibling on the same volume. Preserve the old app and restore it if
+# promotion fails. Never terminate a running chat or replace an unrelated app.
+promote() {
+  local src="$1" parent="$2" target="$2/DustkeeperPet.app" old=""
+  [ ! -L "$target" ] || fail "目标是链接，保留原样"
+  if [ -e "$target" ]; then
+    [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$target/Contents/Info.plist")" = "com.litany.dustkeeper.pet" ] || fail "目标不是鲸鱼娘"
+    old="$(mktemp -d "$parent/.whale-backup.XXXXXXXX")/DustkeeperPet.app.previous"
+    mv "$target" "$old"
+    echo "== 旧版已保留在 $old"
+  fi
+  if ! mv "$src" "$target"; then
+    if [ -n "$old" ] && [ ! -e "$target" ]; then mv "$old" "$target"; fi
+    fail "无法放入目标位置"
+  fi
+}
+promote "$APP" "$OUT"
+APP="$OUT/DustkeeperPet.app"
+echo "== 构建完成 $ROOT/$APP"
 
 if [ "${1:-}" = "--install" ]; then
-  pkill -x DustkeeperPet 2>/dev/null && sleep 1
-  mkdir -p "$HOME/Applications" "$HOME/.local/bin"
-  rm -rf "$HOME/Applications/DustkeeperPet.app"
-  cp -R "$APP" "$HOME/Applications/" || fail "复制到 ~/Applications 失败"
-  ln -sf "$HOME/Applications/DustkeeperPet.app/Contents/Resources/dustkeeper-pet" "$HOME/.local/bin/dustkeeper-pet"
-  open "$HOME/Applications/DustkeeperPet.app"
-  echo "== 已安装到 ~/Applications 并启动；命令行可用 dustkeeper-pet"
+  if pgrep -x DustkeeperPet >/dev/null; then fail "请先退出正在运行的鲸鱼娘，已保留新构建"; fi
+  parent="$HOME/Applications"
+  mkdir -p "$parent" "$HOME/.local/bin"
+  pending="$(mktemp -d "$parent/.whale-install.XXXXXXXX")/DustkeeperPet.app"
+  ditto "$APP" "$pending"
+  codesign --verify --strict --deep "$pending"
+  resume=0
+  if [ -d "$parent/DustkeeperPet.app" ]; then resume=1; fi
+  promote "$pending" "$parent"
+  link="$HOME/.local/bin/dustkeeper-pet"
+  if [ ! -e "$link" ] && [ ! -L "$link" ]; then
+    ln -s "$parent/DustkeeperPet.app/Contents/Resources/dustkeeper-pet" "$link"
+  fi
+  if [ "$resume" = 1 ]; then open "$parent/DustkeeperPet.app" --args --resume-after-upgrade
+  else open "$parent/DustkeeperPet.app"; fi
 fi
 } 2>&1 | tee "$LOG"

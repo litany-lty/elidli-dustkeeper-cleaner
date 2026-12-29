@@ -20,8 +20,75 @@ class FloatingPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// Store the sprite, not its larger transparent panel, relative to the usable display.
+struct PetAnchor: Codable, Equatable {
+    let display: UInt32
+    let x, y: CGFloat
+
+    var edge: Roamer.Edge? {
+        if y == 1 { return .top }
+        if x == 0 { return .left }
+        if x == 1 { return .right }
+        return nil
+    }
+
+    init?(sprite: CGRect, area: CGRect, display: UInt32, edgesOnly: Bool) {
+        let snap = min(22, max(12, sprite.width * 0.12))
+        func fraction(_ offset: CGFloat, _ span: CGFloat) -> CGFloat {
+            guard span > 0 else { return 0.5 }
+            if edgesOnly, offset <= snap { return 0 }
+            if edgesOnly, span - offset <= snap { return 1 }
+            return min(1, max(0, offset / span))
+        }
+        self.display = display
+        x = fraction(sprite.minX - area.minX, area.width - sprite.width)
+        y = fraction(sprite.minY - area.minY, area.height - sprite.height)
+        if edgesOnly && x > 0 && x < 1 && y > 0 && y < 1 { return nil }
+    }
+
+    func origin(in area: CGRect, sprite: CGRect) -> CGPoint {
+        CGPoint(x: area.minX + (area.width - sprite.width) * min(1, max(0, x)) - sprite.minX,
+                y: area.minY + (area.height - sprite.height) * min(1, max(0, y)) - sprite.minY)
+    }
+}
+
+/// A quick drop still uses gravity. Waiting for the small acknowledgement or
+/// holding Shift lets the user choose an exact spot without opening a menu.
+struct DropPause {
+    private var anchor: CGPoint?
+    private var since: TimeInterval = 0
+    static let delay: TimeInterval = 0.42
+
+    @discardableResult
+    mutating func moved(to point: CGPoint, at time: TimeInterval) -> Bool {
+        if let anchor, hypot(point.x - anchor.x, point.y - anchor.y) <= 6 { return false }
+        anchor = point
+        since = time
+        return true
+    }
+
+    func ready(at time: TimeInterval) -> Bool { anchor != nil && time - since >= Self.delay }
+}
+
+extension NSScreen {
+    var petDisplayID: UInt32 { (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0 }
+}
+
 final class PetWindow: FloatingPanel {
+    var pin: PetAnchor? {
+        didSet {
+            UserDefaults.standard.set(pin.flatMap { try? JSONEncoder().encode($0) }, forKey: "petAnchor")
+        }
+    }
     init(stageSize: NSSize) { super.init(size: stageSize, mouse: true) }
+
+    // A point outside cannot be intercepted by this window. Re-arm there
+    // so a direct move and click on the sprite in one frame is not lost.
+    // The clear margin stays pass-through, including the thought bubble gap.
+    static func receivesPointer(visible:Bool,held:Bool,moving:Bool,in frame:CGRect,at cursor:CGPoint,
+                                hit:@autoclosure ()->Bool)->Bool {
+        visible && (held || !moving && (!frame.contains(cursor) || hit()))
+    }
     // Hanging from the top of the screen, her window reaches up under the menu
     // bar; macOS would otherwise push it back down below it.
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
@@ -53,6 +120,7 @@ func fade(_ w: NSWindow, in show: Bool, duration: TimeInterval = 0.18) {
 final class BubbleText: ObservableObject {
     @Published var shown = ""
     @Published var tailX: CGFloat = 0.5 // 0...1 along the bottom edge
+    @Published var below = false
 }
 
 enum BubbleStyle { case speech, thought }
@@ -115,8 +183,8 @@ struct BubbleCore: View {
         .frame(width: width, alignment: .topLeading)
         .fixedSize(horizontal: false, vertical: true)
         .padding(.horizontal, 13)
-        .padding(.top, 9)
-        .padding(.bottom, 9 + 8)
+        .padding(.top, text.below ? 17 : 9)
+        .padding(.bottom, text.below ? 9 : 17)
         .background(
             Group {
                 if thought {
@@ -128,7 +196,7 @@ struct BubbleCore: View {
                         .fill(LinearGradient(colors: [Color.white, Color(red: 0.94, green: 0.96, blue: 1)], startPoint: .top, endPoint: .bottom))
                         .shadow(color: Color(red: 0.1, green: 0.15, blue: 0.4).opacity(0.22), radius: 5, y: 2)
                 }
-            }
+            }.scaleEffect(x: 1, y: text.below ? -1 : 1)
         )
         .overlay(
             Group {
@@ -137,13 +205,14 @@ struct BubbleCore: View {
                 } else {
                     BubbleShape(tailX: text.tailX).stroke(Color(red: 0.55, green: 0.66, blue: 0.9).opacity(0.9), lineWidth: 1.2)
                 }
-            }
+            }.scaleEffect(x: 1, y: text.below ? -1 : 1)
         )
         .padding(8)
     }
 }
 
 final class BubblePanel {
+    var spriteBottom: (() -> CGFloat)?
     let panel = FloatingPanel(size: NSSize(width: 260, height: 80), mouse: false)
     private let model = BubbleText()
     private let host: NSHostingView<BubbleView>
@@ -160,6 +229,13 @@ final class BubblePanel {
 
     /// Each character as it appears (for her voice).
     var onChar: ((Character) -> Void)?
+    var onLineEnd: (() -> Void)?
+
+    private func endLine() {
+        let action = onLineEnd
+        onLineEnd = nil
+        action?()
+    }
 
     init() {
         host = NSHostingView(rootView: BubbleView(full: "", width: 10, style: .speech, text: model))
@@ -210,6 +286,7 @@ final class BubblePanel {
     }
 
     private func start(style: BubbleStyle, at headTop: NSPoint, screen: NSScreen?) {
+        endLine()
         self.style = style
         self.screen = screen
         anchor = headTop
@@ -257,6 +334,7 @@ final class BubblePanel {
         hideWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
+            self.endLine()
             fade(self.panel, in: false, duration: 0.3)
         }
         hideWork = work
@@ -264,6 +342,7 @@ final class BubblePanel {
     }
 
     func hide() {
+        endLine()
         hideWork?.cancel()
         typeTimer?.invalidate()
         streaming = false
@@ -279,9 +358,13 @@ final class BubblePanel {
 
     private func place(size: NSSize) {
         var x = anchor.x - size.width / 2
-        let y = anchor.y - 4
+        var y = anchor.y + 2
         if let vf = screen?.visibleFrame {
             x = min(max(vf.minX + 2, x), vf.maxX - size.width - 2)
+            let below = y + size.height > vf.maxY && (spriteBottom?() ?? anchor.y) - vf.minY > vf.maxY - anchor.y
+            if below != model.below { model.below = below }
+            if below { y = (spriteBottom?() ?? anchor.y) - size.height - 2 }
+            y = max(vf.minY, min(y, vf.maxY - size.height))
         }
         model.tailX = (anchor.x - x) / max(1, size.width)
         panel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
@@ -299,7 +382,7 @@ func pngOf(_ view: NSView) -> Data? {
     return rep.representation(using: .png, properties: [:])
 }
 
-// MARK: - hover status card
+// MARK: - companion status card
 
 struct FullnessBar: View {
     var value: Int
@@ -343,27 +426,21 @@ struct StatusCardView: View {
                     .background(Capsule().fill((s?.isHungry ?? false) ? Color.orange.opacity(0.18) : Color.blue.opacity(0.12)))
             }
             VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("饱腹度").font(.system(size: 11)).foregroundColor(.secondary)
-                    Spacer()
-                    Text("\(s?.fullness ?? 0)").font(.system(size: 11, weight: .semibold)).monospacedDigit()
-                }
+                ReviewRow(Text("饱腹度").font(.system(size: 11)).foregroundColor(.secondary),
+                    Text("\(s?.fullness ?? 0)").font(.system(size: 11, weight: .semibold)).monospacedDigit())
                 FullnessBar(value: s?.fullness ?? 0)
             }
             let life = Life.shared
             VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("精力").font(.system(size: 11)).foregroundColor(.secondary)
-                    Spacer()
-                    Text(life.energy < 25 ? "困了" : life.energy < 55 ? "还行" : "精神").font(.system(size: 11, weight: .semibold))
-                }
+                ReviewRow(Text("精力").font(.system(size: 11)).foregroundColor(.secondary),
+                    Text(life.energy < 25 ? "困了" : life.energy < 55 ? "还行" : "精神").font(.system(size: 11, weight: .semibold)))
                 FullnessBar(value: Int(life.energy))
             }
             row("heart.fill", "和你", "\(life.tierName) · 第 \(life.daysTogether) 天")
-            if let t = s?.treats_today, t > 0 { row("takeoutbag.and.cup.and.straw.fill", "今天的点心", "\(t) 份") }
             Divider()
-            let meal = s?.totals("meal")
-            row("fork.knife", "菜单", (meal?.count ?? 0) > 0 ? "正餐 \(meal!.count) 样 · \(Fmt.bytes(meal!.bytes))" : "暂时没有")
+            if case .review(let dish) = model.mealPrompt() {
+                row("fork.knife", "菜单", dish.name)
+            }
             row("takeoutbag.and.cup.and.straw", "胃里", (s?.stomach.count ?? 0) > 0 ? "\(s!.stomach.count) 样 · \(Fmt.bytes(s!.stomach.bytes))" : "空的")
             if let next = s?.stomach.next_digest_at {
                 row("clock", "下次消化", Fmt.when(next))
@@ -371,9 +448,6 @@ struct StatusCardView: View {
             row("internaldrive", "磁盘剩余", model.diskFree.map { Fmt.bytes($0) } ?? "—")
             if let t = s?.last_meal_at { row("sparkles", "上一顿", Fmt.when(t)) }
             if (s?.total_eaten_bytes ?? 0) > 0 { row("chart.bar.fill", "一共吃掉", Fmt.bytes(s!.total_eaten_bytes)) }
-            Divider()
-            Text("摸头 · 双击说话 · 点三下打字 · 右键喂点心")
-                .font(.system(size: 10.5)).foregroundColor(.secondary)
         }
         .padding(14)
         .frame(width: 250)

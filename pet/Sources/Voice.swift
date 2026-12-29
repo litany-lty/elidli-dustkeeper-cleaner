@@ -32,7 +32,7 @@ final class Voice {
     }
 
     private func play(_ buf: AVAudioPCMBuffer) {
-        guard visible, SFX.on, !broken, !Ears.shared.listening else { return }
+        guard visible, SFX.on, !SFX.meeting, !broken, !Ears.shared.listening else { return }
         if !attached {
             engine.attach(player)
             engine.connect(player, to: engine.mainMixerNode, format: format)

@@ -33,7 +33,8 @@ func relieve(env *Env, budget time.Duration, low func() bool) (*ReliefResult, er
 		return nil, errors.New("自动清理需要有效的盘点时间")
 	}
 	r := &ReliefResult{ReleaseResult: ReleaseResult{Skipped: []ReleaseSkip{}}}
-	if !env.Config.AutoRelief || !low() {
+	grant := &autoGrant{id: env.Config.reliefConsent(), low: low}
+	if !grant.current(env.Config) || !low() {
 		return r, nil
 	}
 	unlock, err := env.lock()
@@ -41,7 +42,7 @@ func relieve(env *Env, budget time.Duration, low func() bool) (*ReliefResult, er
 		return nil, err
 	}
 	defer unlock()
-	if !env.Config.AutoRelief || !low() {
+	if !grant.current(env.Config) || !low() {
 		return r, nil
 	}
 	ledger, err := reconcile(env)
@@ -52,69 +53,9 @@ func relieve(env *Env, budget time.Duration, low func() bool) (*ReliefResult, er
 	before, statErr := freeSpace(env.Home)
 	r.Ran = true
 	deadline := time.Now().Add(budget)
-	// The config can be edited outside the app. A newly protected path or
-	// a disabled policy must take effect even during a long scan.
-	allowed := func() bool {
-		if !low() {
-			return false
-		}
-		if env.fromDisk {
-			if err := env.loadConfig(); err != nil || !env.Config.AutoRelief {
-				return false
-			}
-			if err := env.loadProtection(); err != nil {
-				return false
-			}
-			env.choices.rememberRestores(ledger)
-		}
-		return true
-	}
-
-	// A snack may already be staged by the regular timer. An empty ID
-	// list would mean "all due", so name exactly one verified entry.
-	for i := range ledger.Entries {
-		e := &ledger.Entries[i]
-		if e.State != StateInStomach || e.DigestPaused || !env.stagedCache(e) {
-			continue
-		}
-		if time.Now().After(deadline) || !allowed() {
-			break
-		}
-		d, err := digestLocked(env, []string{e.ID}, allowed)
-		if err != nil {
-			return r, err
-		}
-		r.DeletedBytes += d.Bytes
-		r.DeletedCount += len(d.Digested)
-		for _, issue := range d.Errors {
-			r.Skipped = append(r.Skipped, ReleaseSkip{ID: issue.ID, Why: issue.Why})
-		}
-	}
-	// Review-only targets, project dependencies, media and render
-	// sequences never enter the automatic selection.
-	for _, t := range env.diskTargets(deadline) {
-		if t.format == "" {
-			continue
-		}
-		if time.Now().After(deadline) || !allowed() {
-			break
-		}
-		m := env.measurePath(t.path, deadline, nil)
-		now := env.Now()
-		if env.cacheRisk(t.path, m, now, deadline) != "" {
-			continue
-		}
-		if !allowed() {
-			break
-		}
-		c := cacheCandidate(t, m, releaseID(now, m), "空间不足，自动清理已核对的可再生缓存")
-		result, err := releaseChosen(env, []Candidate{c}, &ReleaseResult{}, allowed)
-		if err != nil {
-			return r, err
-		}
-		r.DeletedBytes += result.DeletedBytes
-		r.DeletedCount += result.DeletedCount
-		r.Skipped = append(r.Skipped, result.Skipped...)
+	_, r.ReleaseResult, err = grant.releaseCaches(env, ledger, time.Time{}, deadline, nil)
+	if err != nil {
+		return r, err
 	}
 	r.Incomplete = time.Now().After(deadline)
 	if after, err := freeSpace(env.Home); err == nil && statErr == nil {
@@ -122,4 +63,61 @@ func relieve(env *Env, budget time.Duration, low func() bool) (*ReliefResult, er
 		r.FreeChange = &delta
 	}
 	return r, nil
+}
+
+// Both urgent relief and scheduled renewal operate only on a fresh,
+// verified cache. A renewal additionally needs its own mature observation.
+// The consumer never receives an old stomach entry as a deletion target.
+func (g *autoGrant) releaseCaches(e *Env, l *Ledger, at, deadline time.Time, mature func(renewableProof, int64) bool) (*Ledger, ReleaseResult, error) {
+	result := ReleaseResult{Skipped: []ReleaseSkip{}}
+	if g == nil || g.sorting != nil || !g.immediate() || g.renew && g.low != nil || g.renew != (mature != nil) {
+		return l, result, errCareChanged
+	}
+	for _, t := range e.diskTargets(deadline) {
+		if !e.Config.directCache(t.format) {
+			continue
+		}
+		if time.Now().After(deadline) || !g.refresh(e, l) {
+			break
+		}
+		m := e.measurePath(t.path, deadline, nil)
+		if !g.renew {
+			at = e.Now()
+		}
+		if e.cacheRisk(t.path, m, at, deadline) != "" {
+			continue
+		}
+		reason := "空间不足，自动清理已核对的可再生缓存"
+		if g.renew {
+			if !mature(e.renewalHome(t, m, deadline), m.Bytes) || !g.guard.fits(t.path, m.Bytes, e.Config) {
+				continue
+			}
+			reason = "连续核实的闲置可再生缓存"
+		}
+		if !g.refresh(e, l) || time.Now().After(deadline) {
+			break
+		}
+		c := cacheCandidate(t, m, releaseID(at, m), reason)
+		res, err := releaseChosen(e, []Candidate{c}, &ReleaseResult{}, g)
+		if err != nil {
+			return l, result, err
+		}
+		if guard := g.guard; guard != nil {
+			if guard.partial > 0 && res.DeletedCount == 0 {
+				res.DeletedBytes = guard.partial
+			}
+			guard.account(res.DeletedBytes)
+			if len(res.Skipped) > 0 && guard.receipt.Reason == "" {
+				guard.receipt.Reason = "changed"
+			}
+		}
+		result.DeletedBytes += res.DeletedBytes
+		result.DeletedCount += res.DeletedCount
+		result.Skipped = append(result.Skipped, res.Skipped...)
+		l, err = loadLedger(e)
+		if err != nil || !careReady(l) {
+			return l, result, errors.New("上次操作尚未完成，已停止")
+		}
+	}
+	return l, result, nil
 }

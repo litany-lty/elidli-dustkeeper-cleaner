@@ -208,7 +208,7 @@ func inspectSequence(env *Env, project renderProject, dir string, device uint64,
 			return DiskItem{}, Measure{}, err
 		}
 		st := info.Sys().(*syscall.Stat_t)
-		if !info.Mode().IsRegular() || info.Size() == 0 || st.Nlink != 1 || uint64(st.Dev) != device {
+		if !info.Mode().IsRegular() || info.Size() == 0 || st.Nlink != 1 || fileDevice(st.Dev) != device {
 			mixed = true
 			continue
 		}
